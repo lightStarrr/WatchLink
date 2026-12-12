@@ -113,7 +113,7 @@ final class OHealthUiBridge implements AutoCloseable {
             accountGetter=Class.forName(accountSymbol[0],false,loader).getDeclaredMethod(accountSymbol[1]);
             napCards=new OHealthNapBridge(module,loader,app,settings,this);
             try {napCards.install(sources.toArray(String[]::new),accountGetter);}
-            catch(Exception e){napCards.close();ProbeLog.info("HEALTH_SYNC_NAP_UI_UNAVAILABLE error="+e.getClass().getSimpleName());}
+            catch(Exception | LinkageError e){napCards.unavailable(e);}
             // The native day card only opens composition details for rendering categories 2/3.
             // mm.j already infers category 3 for a non-empty modern bodyCompositionDetail.
             // Apply that same presentation rule to our records; the stored/cloud source stays unset.

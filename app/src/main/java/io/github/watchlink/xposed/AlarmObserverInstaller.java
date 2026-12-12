@@ -162,7 +162,7 @@ final class AlarmObserverInstaller {
             } else if (profile == TargetProfile.MY_DEVICES) {
                 MyDevicesBridge bridge = myDevicesBridge;
                 if (bridge == null) {
-                    bridge = MyDevicesBridge.installEarlyHook(module, loader, remotePrefs);
+                    bridge = MyDevicesBridge.installReloadHooks(module, loader, remotePrefs);
                     myDevicesBridge = bridge;
                 }
                 bridge.attachContext(hostContext, settings, this, sources);

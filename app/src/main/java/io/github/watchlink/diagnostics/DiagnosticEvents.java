@@ -108,6 +108,8 @@ final class DiagnosticEvents {
             + "ui_mode=LOCK_SCREEN ui_mode=TOP_WINDOW ui_mode=FLUID_CARD ui_mode=LISTENER "
             + "api=101 api=102 "
             + "resolver=CACHE resolver=FAST_PATH resolver=DEX_SCAN resolver=DEGRADED resolver=UNAVAILABLE "
+            + "operation=CARD_EVENT operation=OBSERVER_RECOVERY operation=OBSERVER_RESCAN operation=OBSERVER_UPDATE "
+            + "operation=NAP_SYMBOLS operation=NAP_BINDING operation=NAP_ACCOUNT operation=NAP_CARD operation=NAP_PREFS "
             + "operation=DISMISS operation=SNOOZE operation=ICON_IDENTITY operation=ICON_PLUGIN operation=ICON_CONVERTER "
             + "action_source=SDK_AND_INTENT action_source=SDK_ONLY action_source=INTENT_ONLY "
             + "result=VERIFIED result=APPLIED result=REJECTED result=UNCERTAIN "

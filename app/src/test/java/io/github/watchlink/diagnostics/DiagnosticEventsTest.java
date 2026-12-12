@@ -14,7 +14,8 @@ public final class DiagnosticEventsTest {
     }
 
     @Test public void hostContractFailuresAndPanelRoutingSurviveExportWithoutPrivateData() {
-        for (String operation : new String[]{"ICON_IDENTITY", "ICON_PLUGIN", "ICON_CONVERTER"}) {
+        for (String operation : new String[]{"ICON_IDENTITY", "ICON_PLUGIN", "ICON_CONVERTER",
+                "CARD_EVENT", "OBSERVER_RECOVERY", "OBSERVER_RESCAN", "OBSERVER_UPDATE"}) {
             String event = "MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=" + operation;
             assertEquals(event, DiagnosticEvents.event(event + " device=private path=private"));
         }
@@ -34,6 +35,13 @@ public final class DiagnosticEventsTest {
                 DiagnosticEvents.event("HEALTH_NOTIFY_REMOVAL_UNAVAILABLE source=PHONE reason=CONTRACT"));
         String purification = "HEALTH_PURIFY_FAILED operation=TELEMETRY_ENQUEUE type=NoSuchMethodException process=main";
         assertEquals(purification, DiagnosticEvents.event(purification + " operation=private"));
+    }
+
+    @Test public void napInstallErrorsKeepOnlyTheStageAndExceptionType() {
+        for (String stage : new String[]{"NAP_SYMBOLS", "NAP_BINDING", "NAP_ACCOUNT", "NAP_CARD", "NAP_PREFS"}) {
+            String safe = "HEALTH_SYNC_NAP_UI_UNAVAILABLE operation=" + stage + " type=NoSuchMethodException";
+            assertEquals(safe, DiagnosticEvents.event(safe + " account=private date=private error=private"));
+        }
     }
 
     @Test public void healthUpgradeDiagnosticsKeepOnlyKnownHookStatus() {

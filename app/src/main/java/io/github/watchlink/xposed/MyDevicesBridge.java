@@ -87,11 +87,10 @@ final class MyDevicesBridge {
         boolean availableOnWorker() { return file.isFile() && file.length() > 64; }
     }
     private volatile CachedIcon customIcon;
-    private volatile Object capturedObserver;
+    private final ObserverSlot observers;
+    private long lastRecoveryMs = -30_000L;
     private volatile Object capturedConfigManager;
     private volatile Field configManagerMapField;
-    private volatile boolean observerAddedDevice;
-    private volatile String lastObserverDeviceId = "";
     private volatile Object virtualDeviceApp;
     private volatile Object virtualDeviceAppConfig;
     private volatile long lastQueryLogElapsedMs;
@@ -100,7 +99,9 @@ final class MyDevicesBridge {
     private Method observerOnUpdated;
     private Method observerOnRemoved;
 
-    private MyDevicesBridge(XposedInterface module, ClassLoader loader, SharedPreferences earlyRemotePrefs) {
+    private MyDevicesBridge(XposedInterface module, ClassLoader loader, SharedPreferences earlyRemotePrefs,
+                            boolean reloading) {
+        this.observers = new ObserverSlot(reloading);
         this.module = module;
         this.loader = loader;
         this.earlyRemotePrefs = earlyRemotePrefs;
@@ -111,7 +112,13 @@ final class MyDevicesBridge {
      * DeviceApplication.attachBaseContext()/onCreate() initializes Koin & ConfigurationManager.
      */
     static MyDevicesBridge installEarlyHook(XposedInterface module, ClassLoader loader, SharedPreferences remotePrefs) {
-        MyDevicesBridge bridge = new MyDevicesBridge(module, loader, remotePrefs);
+        MyDevicesBridge bridge = new MyDevicesBridge(module, loader, remotePrefs, false);
+        bridge.installEarlyHooksSync();
+        return bridge;
+    }
+
+    static MyDevicesBridge installReloadHooks(XposedInterface module, ClassLoader loader, SharedPreferences remotePrefs) {
+        MyDevicesBridge bridge = new MyDevicesBridge(module, loader, remotePrefs, true);
         bridge.installEarlyHooksSync();
         return bridge;
     }
@@ -128,6 +135,7 @@ final class MyDevicesBridge {
         if (queryCls != null) {
             queryHookReady = installProviderQueryHooks(queryCls);
         }
+        installCardEventHook();
         installIconHooks();
         ProbeLog.info("MYDEVICES_EARLY_HOOK source=MY_DEVICES result="
                 + (supportHookReady && configHookReady && observerHookReady && queryHookReady ? "APPLIED" : "UNAVAILABLE"));
@@ -198,7 +206,7 @@ final class MyDevicesBridge {
         if (controlCenter != null) controlCenter.close();
         HostSettings s = settings;
         if (s != null) { s.onMyDevicesCardChanged(null); s.onHealthNativePanelChanged(null); }
-        capturedObserver = null;
+        observers.remove();
         capturedConfigManager = null;
         Context ctx = app;
         if (syncReceiver != null && ctx != null) {
@@ -430,16 +438,18 @@ final class MyDevicesBridge {
             Method addObs = agentCls.getDeclaredMethod("addDeviceObserver", String.class, obsCls);
             hook("mydevices.observer.add", addObs, chain -> {
                 Object res = chain.proceed();
-                if (active && VIRTUAL_PKG.equals(chain.getArg(0)) && chain.getArg(1) != null) {
-                    capturedObserver = chain.getArg(1);
-                    observerAddedDevice = false;
+                if (active && VIRTUAL_PKG.equals(chain.getArg(0)) && obsCls.isInstance(chain.getArg(1))) {
+                    var binding = observers.register(chain.getArg(1));
+                    if (binding == null) return res;
                     ProbeLog.info("MYDEVICES_OBSERVER_CAPTURED source=MY_DEVICES");
-                    worker.execute(() -> {
-                        if (active && isCardEnabled()) {
-                            requestPullSafe();
-                            pushObserverStateLocked();
-                        }
-                    });
+                    try {
+                        worker.execute(() -> {
+                            if (active && observers.current() == binding && binding.announcedId == null && isCardEnabled()) {
+                                requestPullSafe();
+                                pushObserverStateLocked();
+                            }
+                        });
+                    } catch (java.util.concurrent.RejectedExecutionException closed) { /* tearing down */ }
                 }
                 return res;
             });
@@ -448,8 +458,7 @@ final class MyDevicesBridge {
                 Method removeObs = agentCls.getDeclaredMethod("removeDeviceObserver", String.class);
                 hook("mydevices.observer.remove", removeObs, chain -> {
                     if (active && VIRTUAL_PKG.equals(chain.getArg(0))) {
-                        capturedObserver = null;
-                        observerAddedDevice = false;
+                        observers.remove();
                     }
                     return chain.proceed();
                 });
@@ -489,7 +498,7 @@ final class MyDevicesBridge {
                 Object rawUri = chain.getArg(0);
                 if (active && isVirtualUri(rawUri)) {
                     if (!isCardEnabled()) return Collections.emptyList();
-                    String json = currentDeviceJson();
+                    String json = currentDeviceJson(ensureSnapshot());
                     if (json.isEmpty()) {
                         worker.execute(this::requestPullSafe);
                         return Collections.emptyList();
@@ -505,10 +514,9 @@ final class MyDevicesBridge {
                     if (!isCardEnabled()) return "";
                     MyDevicesCardCodec.CardSnapshot snap = ensureSnapshot();
                     Object requestedId = chain.getArg(1);
-                    if (snap != null && snap.valid()
-                            && (requestedId == null || snap.deviceId().equals(requestedId))) {
+                    if (snap != null && snap.valid() && snap.deviceId().equals(requestedId)) {
                         logQueryServedThrottled();
-                        return currentDeviceJson();
+                        return currentDeviceJson(snap);
                     }
                     worker.execute(this::requestPullSafe);
                     return "";
@@ -539,19 +547,42 @@ final class MyDevicesBridge {
         }
     }
 
+    /** 17.25.30 classes.dex. CardsProxyManager.d dispatches show, hide and refresh events
+     * to AppDeviceService.notifyEvent, which would open our in-memory authority as a provider.
+     * The separate scanner callbacks and native device events must still run. */
+    private void installCardEventHook() {
+        try {
+            Class<?> device = loadHostClass(IDEVICE_CLASS);
+            Class<?> info = loadHostClass("com.oplus.mydevices.domain.entities.device.DeviceInfo");
+            Class<?> cards = loadHostClass("aa.Pf");
+            if (!device.isAssignableFrom(info) || !loadHostClass(MyDevicesControlSymbols.CARDS).isAssignableFrom(cards))
+                throw new NoSuchMethodException("Card event contract changed");
+            var identity = DeviceIdentity.resolve(device);
+            Method dispatch = HostContract.declaredInstance(info, "isCardShouldDispatchShowEvent", boolean.class);
+            module.deoptimize(HostContract.declaredInstance(cards, "d", void.class, int.class, List.class));
+            hook("mydevices.card.dispatch", dispatch, chain -> {
+                if (active && isCardEnabled() && identity.matches(chain.getThisObject(), latestSnapshot)) return false;
+                return chain.proceed();
+            });
+            ProbeLog.info("MYDEVICES_CARD_HOOK_READY source=MY_DEVICES operation=CARD_EVENT");
+        } catch (Throwable error) {
+            ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=CARD_EVENT", error);
+        }
+    }
+
     /** MyDevices 17.25.30 classes.dex, main process, onPackageReady loader. */
     private void installIconHooks() {
         Class<?> device;
         DeviceIdentity identity;
         try {
-            device = loadIconClass(IDEVICE_CLASS);
+            device = loadHostClass(IDEVICE_CLASS);
             identity = DeviceIdentity.resolve(device);
         } catch (Throwable error) {
             ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=ICON_IDENTITY", error);
             return;
         }
         try {
-            Method lookup = loadIconClass(DEVICE_INFO_KT_CLASS).getDeclaredMethod("getPluginLookupPackage", device);
+            Method lookup = loadHostClass(DEVICE_INFO_KT_CLASS).getDeclaredMethod("getPluginLookupPackage", device);
             if (!Modifier.isStatic(lookup.getModifiers()) || lookup.getReturnType() != String.class)
                 throw new NoSuchMethodException("Unexpected plugin lookup contract");
             hook("mydevices.icon.plugin.pkg", lookup, chain -> {
@@ -564,7 +595,7 @@ final class MyDevicesBridge {
             ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=ICON_PLUGIN", error);
         }
         try {
-            Class<?> converter = loadIconClass(DEVICE_ICON_CONVERTER_CLASS);
+            Class<?> converter = loadHostClass(DEVICE_ICON_CONVERTER_CLASS);
             Method file = HostContract.declaredInstance(converter, "getIconFileByRawUri", File.class, device);
             Method uri = HostContract.declaredInstance(converter, "convertIconUri", String.class, device);
             hook("mydevices.icon.file", file, chain -> {
@@ -585,7 +616,7 @@ final class MyDevicesBridge {
         }
     }
 
-    private Class<?> loadIconClass(String name) throws ClassNotFoundException {
+    private Class<?> loadHostClass(String name) throws ClassNotFoundException {
         Class<?> cls = loadClass(name);
         if (cls.getClassLoader() != loader) throw new ClassNotFoundException(name);
         return cls;
@@ -798,31 +829,85 @@ final class MyDevicesBridge {
         }
     }
 
-    private void pushObserverStateLocked() {
-        Object obs = capturedObserver;
-        MyDevicesCardCodec.CardSnapshot snap = ensureSnapshot();
-        if (obs == null || snap == null || !snap.valid()) return;
+    /** Hot reload loses the module's observer reference while the host retains its registration.
+     * A new registration or removal always wins over a recovery already running on the worker. */
+    static final class ObserverSlot {
+        static final class Binding {
+            final Object receiver;
+            String announcedId; // Worker only, never carried over to a replacement registration.
+            Binding(Object receiver) { this.receiver = receiver; }
+        }
+
+        private boolean pending;
+        private volatile Binding current;
+        ObserverSlot(boolean reload) { pending = reload; }
+        Binding current() { return current; }
+        synchronized boolean pending() { return pending; }
+        synchronized Binding register(Object observer) {
+            if (observer == null || current != null && current.receiver == observer) return null;
+            pending = false;
+            current = new Binding(observer);
+            return current;
+        }
+        synchronized boolean restore(Object observer) {
+            return pending && register(observer) != null;
+        }
+        synchronized void remove() { pending = false; current = null; }
+    }
+
+    private void recoverObserverOnWorker() {
+        if (!observers.pending() || !queryHookReady || !isEarlyHookReady()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastRecoveryMs < 30_000L) return;
+        lastRecoveryMs = now;
         try {
-            if (!observerAddedDevice || !snap.deviceId().equals(lastObserverDeviceId)) {
-                if (observerOnAdd != null) {
-                    observerOnAdd.invoke(obs, snap.deviceId());
-                    observerAddedDevice = true;
-                    lastObserverDeviceId = snap.deviceId();
-                }
-            } else if (observerOnUpdated != null) {
-                observerOnUpdated.invoke(obs, snap.deviceId());
+            var recovery = new MyDevicesObserverRecovery(loader, loadHostClass(CONFIGURATION_MGR));
+            Object registered = recovery.registered(loadHostClass(APP_AGENT_MGR), loadHostClass(DEVICE_APP_OBSERVER_CLASS));
+            if (!active || !isCardEnabled() || !observers.pending()) return;
+            capturedConfigManager = recovery.configuration;
+            syncConfigMap(true);
+            if (registered != null) {
+                if (observers.restore(registered))
+                    ProbeLog.info("MYDEVICES_OBSERVER_CAPTURED source=MY_DEVICES operation=OBSERVER_RECOVERY");
+            } else if (observers.pending()) {
+                // An absent scanner registers via addDeviceObserver. A cached scanner re-queries
+                // our virtual package directly. No polling or retries without a new snapshot.
+                recovery.rescan();
+                ProbeLog.info("MYDEVICES_EARLY_HOOK source=MY_DEVICES operation=OBSERVER_RESCAN result=SUBMITTED");
             }
-        } catch (Throwable ignored) {}
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            ProbeLog.failure("MYDEVICES_CARD_DEGRADED source=MY_DEVICES operation=OBSERVER_RECOVERY", unavailable);
+        }
+    }
+
+    private void pushObserverStateLocked() {
+        if (!active || !isCardEnabled()) return;
+        MyDevicesCardCodec.CardSnapshot snap = ensureSnapshot();
+        if (snap == null || !snap.valid()) return;
+        if (observers.current() == null) recoverObserverOnWorker();
+        var binding = observers.current();
+        if (binding == null || !active || !isCardEnabled()) return;
+        try {
+            if (!snap.deviceId().equals(binding.announcedId)) {
+                observerOnAdd.invoke(binding.receiver, snap.deviceId());
+                binding.announcedId = snap.deviceId();
+            } else {
+                observerOnUpdated.invoke(binding.receiver, snap.deviceId());
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            ProbeLog.failure("MYDEVICES_CARD_DEGRADED source=MY_DEVICES operation=OBSERVER_UPDATE", error);
+        }
     }
 
     private void removeFromObserverLocked() {
-        Object obs = capturedObserver;
-        String id = lastObserverDeviceId;
-        if (obs == null || id == null || id.isEmpty() || observerOnRemoved == null) return;
+        var binding = observers.current();
+        if (binding == null || binding.announcedId == null) return;
         try {
-            observerOnRemoved.invoke(obs, id, false, VIRTUAL_PKG);
-            observerAddedDevice = false;
-        } catch (Throwable ignored) {}
+            observerOnRemoved.invoke(binding.receiver, binding.announcedId, false, VIRTUAL_PKG);
+            binding.announcedId = null;
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            ProbeLog.failure("MYDEVICES_CARD_DEGRADED source=MY_DEVICES operation=OBSERVER_UPDATE", error);
+        }
     }
 
     private MyDevicesCardCodec.CardSnapshot ensureSnapshot() {
@@ -834,8 +919,7 @@ final class MyDevicesBridge {
         return snap;
     }
 
-    private String currentDeviceJson() {
-        MyDevicesCardCodec.CardSnapshot snap = ensureSnapshot();
+    private String currentDeviceJson(MyDevicesCardCodec.CardSnapshot snap) {
         if (snap == null || !snap.valid()) return "";
         File icon = currentCustomIconFile(snap);
         long now = SystemClock.elapsedRealtime();
@@ -894,9 +978,8 @@ final class MyDevicesBridge {
         return null;
     }
 
-    private static boolean isVirtualUri(Object rawUri) {
-        if (!(rawUri instanceof String uri)) return false;
-        return uri.contains(MyDevicesCardCodec.VIRTUAL_AUTHORITY);
+    static boolean isVirtualUri(Object rawUri) {
+        return MyDevicesCardCodec.VIRTUAL_URI.equals(rawUri);
     }
 
     private static Object safeInvoke(Method m, Object target) {
