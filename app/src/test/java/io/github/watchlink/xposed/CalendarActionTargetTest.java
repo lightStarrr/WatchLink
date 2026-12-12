@@ -16,6 +16,37 @@ public class CalendarActionTargetTest {
         static Bean bean;
         static Listener listener;
     }
+    static class NativeListener implements Listener {}
+    static class ConcreteWindow {
+        Bean bean = new Bean();
+        NativeListener listener = new NativeListener();
+    }
+    static class AmbiguousWindow extends ConcreteWindow { Listener second; }
+    record Info(boolean force) { public boolean isForceAlert() { return force; } }
+    static class Posted { public Info info; }
+
+    @Test public void serviceAcceptsOnlyThePostedStrongReminderInstance() throws Exception {
+        var record = new Posted();
+        var info = record.info = new Info(true);
+        var field = Posted.class.getField("info");
+        var force = Info.class.getMethod("isForceAlert");
+        assertTrue(CalendarPostedAlert.matches(record, info, field, force));
+        assertFalse(CalendarPostedAlert.matches(record, new Info(true), field, force));
+        assertFalse(CalendarPostedAlert.matches(record, null, field, force));
+        assertFalse(CalendarPostedAlert.matches(null, info, field, force));
+        record.info = new Info(false);
+        assertFalse(CalendarPostedAlert.matches(record, record.info, field, force));
+    }
+
+    @Test public void concreteListenerMustStayBoundToTheSameWindowAndBean() throws Exception {
+        var window = new ConcreteWindow();
+        var target = new CalendarActionTarget(window.bean, window.listener, null);
+        assertTrue(target.ownsUi(window, Listener.class, Bean.class, false));
+        window.bean = new Bean();
+        assertFalse(target.ownsUi(window, Listener.class, Bean.class, false));
+        assertNull(CalendarActionTarget.binding(AmbiguousWindow.class, new AmbiguousWindow(),
+                Listener.class, Bean.class));
+    }
     @Test public void selectsOnlyOneCardOfTheSameKindAndOccurrence() throws Exception {
         var key = new CalendarActionTarget.Occurrence(Bean.class, 7, 123);
         var target = new CalendarActionTarget(new Bean(), null, key);

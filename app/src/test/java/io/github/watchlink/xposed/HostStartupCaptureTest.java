@@ -31,6 +31,22 @@ public class HostStartupCaptureTest {
         public void second(Context context, Intent intent) {}
     }
     static class WrongShape { public static void show(Context context, Intent intent) {} }
+    static class ExpandedTimer {
+        public void display(ExpandedTimer view, Intent intent, String name, String index) {}
+    }
+    static class AmbiguousExpandedTimer {
+        public void first(AmbiguousExpandedTimer view, Intent intent, String name, String index) {}
+        public void second(AmbiguousExpandedTimer view, Intent intent, String name, String index) {}
+    }
+
+    @Test public void earlyTimerRecognizesOnlyTheVerifiedDisplayShapes() throws Exception {
+        assertEquals(ExpandedTimer.class.getDeclaredMethod("display", ExpandedTimer.class, Intent.class,
+                String.class, String.class), HostStartupCapture.timerShow(ExpandedTimer.class));
+        assertEquals(RenamedTimer.class.getDeclaredMethod("renamed", Context.class, Intent.class),
+                HostStartupCapture.timerShow(RenamedTimer.class));
+        assertNull(HostStartupCapture.timerShow(AmbiguousExpandedTimer.class));
+        assertNull(HostStartupCapture.timerShow(WrongShape.class));
+    }
     @Test public void fallbackRequiresUniqueExactShape() throws Exception {
         assertEquals(RenamedTimer.class.getDeclaredMethod("renamed", Context.class, Intent.class),
                 HostStartupCapture.unique(RenamedTimer.class, void.class, false, Context.class, Intent.class));

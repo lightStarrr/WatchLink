@@ -15,7 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
 
-/** Early read-only capture for verified Calendar 17.6.30, Clock 17.6.100, UMS 17.22.8 and Health 17.0.10.330 / 17.0.11.300 anchors.
+/** Early read-only capture for the verified Calendar, Clock, UMS and Health entry points.
  * Obfuscated fast candidates are never consumed until the full resolver confirms the same Method. */
 @RequiresApi(34)
 final class HostStartupCapture {
@@ -74,16 +74,31 @@ final class HostStartupCapture {
     private void remove(String key, long at, long elapsed) { events.put(key, null, at, elapsed); }
 
     private void calendar() throws ReflectiveOperationException {
-        // Actual 17.6.30 defining class from docs/calendar-compat-17.6.30.md.
-        Class<?> controller = type("m9.k");
-        primary = controller.getDeclaredMethod("t", Context.class, type("m9.c"), type("m9.k$c"), type("m9.d"));
-        secondary = controller.getDeclaredMethod("w", boolean.class);
-        if (!Modifier.isStatic(primary.getModifiers()) || primary.getReturnType() != boolean.class
-                || !Modifier.isStatic(secondary.getModifiers()) || secondary.getReturnType() != void.class)
-            throw new NoSuchMethodException("Calendar startup shape");
-        observe(primary, "calendar.early.show", (owner, args, result, at, elapsed) -> {
-            if (Boolean.TRUE.equals(result) && args[1] != null) emit("ring", primary, owner, args, at, elapsed);
-        });
+        try {
+            Class<?> controller = type("m9.k");
+            primary = controller.getDeclaredMethod("t", Context.class, type("m9.c"), type("m9.k$c"), type("m9.d"));
+            secondary = controller.getDeclaredMethod("w", boolean.class);
+            if (!Modifier.isStatic(primary.getModifiers()) || primary.getReturnType() != boolean.class)
+                throw new NoSuchMethodException("Calendar startup shape");
+            observe(primary, "calendar.early.show", (owner, args, result, at, elapsed) -> {
+                if (Boolean.TRUE.equals(result) && args[1] != null) emit("ring", primary, owner, args, at, elapsed);
+            });
+        } catch (ClassNotFoundException | NoSuchMethodException inlined) {
+            // 17.9.0. The full DEX resolver must confirm both hooks and the posted record before use.
+            primary = type(CalendarSymbolResolver.FORCE_ALERT_SERVICE)
+                    .getDeclaredMethod("onStartCommand", Intent.class, int.class, int.class);
+            secondary = type("vu2").getDeclaredMethod("f", boolean.class);
+            if (Modifier.isStatic(primary.getModifiers()) || primary.getReturnType() != int.class)
+                throw new NoSuchMethodException("Calendar service shape");
+            observe(primary, "calendar.early.service", (owner, args, result, at, elapsed) -> {
+                Object info = CalendarPostedAlert.info(args[0]);
+                // A later deferred command must not replace the accepted one in the startup buffer.
+                if (info != null) emit("service:" + java.util.UUID.randomUUID(), primary, null,
+                        new Object[]{info}, at, elapsed);
+            });
+        }
+        if (!Modifier.isStatic(secondary.getModifiers()) || secondary.getReturnType() != void.class)
+            throw new NoSuchMethodException("Calendar stop shape");
         observe(secondary, "calendar.early.stop", (owner, args, result, at, elapsed) -> {
             if (Boolean.FALSE.equals(args[0])) remove("ring", at, elapsed);
         });
@@ -106,16 +121,23 @@ final class HostStartupCapture {
         }
         return found;
     }
+    static Method timerShow(Class<?> view) {
+        Method show = unique(view, void.class, false, view, Intent.class, String.class, String.class);
+        if (show == null) {
+            try { show = view.getDeclaredMethod("v", Context.class, Intent.class); }
+            catch (NoSuchMethodException renamed) { show = unique(view, void.class, false, Context.class, Intent.class); }
+        }
+        return show != null && show.getReturnType() == void.class && !Modifier.isStatic(show.getModifiers())
+                && Modifier.isPublic(show.getModifiers()) ? show : null;
+    }
+
     private void timer() throws ReflectiveOperationException {
         Class<?> view = type(ClockTimerSymbolResolver.VIEW), sound = type(ClockTimerSymbolResolver.KLAXON);
-        // Guarded show v(Context, Intent) is verified by ClockTimerSymbolResolverTest on 17.6.100.
-        try { primary = view.getDeclaredMethod("v", Context.class, Intent.class); }
-        catch (NoSuchMethodException renamed) { primary = unique(view, void.class, false, Context.class, Intent.class); }
-        if (primary != null && (primary.getReturnType() != void.class || Modifier.isStatic(primary.getModifiers())
-                || !Modifier.isPublic(primary.getModifiers()))) primary = null;
+        primary = timerShow(view);
         if (primary == null) throw new NoSuchMethodException("Timer show shape");
         observe(primary, "timer.early.show", (owner, args, result, at, elapsed) -> {
             if (!(args[1] instanceof Intent intent) || !"start_timer_action".equals(intent.getAction())) return;
+            if (args.length == 4 && !ClockCountdownBridge.matchesDisplay(owner, args[0], intent, args[3])) return;
             timerView = owner;
             Intent copy = new Intent(intent.getAction()).putExtra("timer_index", intent.getStringExtra("timer_index"))
                     .putExtra("timer_first_start_time", intent.getLongExtra("timer_first_start_time", -1));

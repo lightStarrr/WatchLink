@@ -50,6 +50,10 @@ public class ClockSnoozePredicateTest {
         checkApk(Clock178RingPathTest.clock179Apk(), "Lt7;", "Li3;");
     }
 
+    @Test public void reads1792PredicateAndItsRoleInTheActualAlarmService() throws Exception {
+        checkApk(Clock178RingPathTest.clock1792Apk(), "Lr7;", "Lh3;");
+    }
+
     private static void checkApk(File apk, String occurrence, String parent) throws Exception {
         try (var zip = new ZipFile(apk); var in = new BufferedInputStream(zip.getInputStream(zip.getEntry("classes2.dex")))) {
             var dex = DexBackedDexFile.fromInputStream(null, in);

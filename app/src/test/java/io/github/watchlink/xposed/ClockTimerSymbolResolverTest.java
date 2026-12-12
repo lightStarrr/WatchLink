@@ -1,6 +1,7 @@
 package io.github.watchlink.xposed;
 
 import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c;
@@ -8,6 +9,7 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference;
+import java.io.BufferedInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -15,6 +17,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.zip.ZipFile;
 import org.junit.Test;
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
@@ -29,9 +33,45 @@ public class ClockTimerSymbolResolverTest {
         var symbols = ClockTimerSymbolResolver.resolve(cache, sources);
         assertNotNull(symbols);
         assertEquals("v", symbols.show());
+        assertFalse(symbols.expanded());
         assertEquals("z", symbols.stop());
         assertTrue(symbols.restart());
         assertEquals(symbols, ClockTimerSymbolResolver.resolve(cache, sources));
+    }
+
+    @Test public void clock1792ReplacesCachedMissAndFindsNativeRepeatListener() {
+        String[] sources = { Clock178RingPathTest.clock1792Apk().getAbsolutePath() };
+        var cache = new ApkSymbolCache(new ClockSymbolResolverTest.MemoryPrefs());
+        cache.write(ApkSymbolCache.fingerprint("timer-v2", sources), Map.of("show", "", "stop", "e", "restart", "false"));
+        var expected = new ClockTimerSymbolResolver.Symbols("d", true, "e", true);
+        assertEquals(expected, ClockTimerSymbolResolver.resolve(cache, sources));
+        assertEquals(expected, ClockTimerSymbolResolver.resolve(cache, sources));
+    }
+
+    @Test public void clock1792RequiresFirstStartGuardStaleReturnAndPlaybackBeforeDisplay() throws Exception {
+        try (var zip = new ZipFile(Clock178RingPathTest.clock1792Apk());
+             var in = new BufferedInputStream(zip.getInputStream(zip.getEntry("classes2.dex")))) {
+            var dex = DexBackedDexFile.fromInputStream(null, in);
+            String view = "Lcom/oplus/alarmclock/timer/TimerFloatingViewService;";
+            var command = Clock178RingPathTest.body(dex, view + "->onStartCommand(Landroid/content/Intent;II)I");
+            var code = new TreeMap<Integer, Instruction>();
+            int pc = 0;
+            for (Instruction op : command) {
+                code.put(pc, op);
+                pc += op.getCodeUnits();
+            }
+            var shows = ClockTimerSymbolResolver.inlineShows(code, 12);
+            assertEquals(1, shows.size());
+            assertEquals(view + "->d(" + view + "Landroid/content/Intent;Ljava/lang/String;Ljava/lang/String;)V",
+                    shows.iterator().next().toString());
+            // DEX code offsets for the key, comparison, equality branch, stale exit, klaxon and startService.
+            for (int offset : new int[]{120, 124, 127, 136, 139, 140, 142, 195, 198, 232, 234, 302}) {
+                var damaged = new TreeMap<>(code);
+                assertNotNull(damaged.remove(offset));
+                assertTrue("Missing guard at " + offset, ClockTimerSymbolResolver.inlineShows(damaged, 12).isEmpty());
+            }
+            assertTrue(ClockTimerSymbolResolver.inlineShows(code, 11).isEmpty());
+        }
     }
 
     @Test public void requiresStoppingTheExactSoundServiceAndPreservingRepeat() {

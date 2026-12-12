@@ -14,6 +14,10 @@ public final class DiagnosticEventsTest {
     }
 
     @Test public void hostContractFailuresAndPanelRoutingSurviveExportWithoutPrivateData() {
+        for (String operation : new String[]{"ICON_IDENTITY", "ICON_PLUGIN", "ICON_CONVERTER"}) {
+            String event = "MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=" + operation;
+            assertEquals(event, DiagnosticEvents.event(event + " device=private path=private"));
+        }
         for (String event : new String[]{"MYDEVICES_CONTROL_CENTER_HOOK_READY",
                 "MYDEVICES_CONTROL_CENTER_ROUTE_APPLIED", "MYDEVICES_NATIVE_PANEL_HOOK_READY",
                 "MYDEVICES_NATIVE_PANEL_SHOWN"}) {

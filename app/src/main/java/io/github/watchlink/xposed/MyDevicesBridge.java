@@ -6,8 +6,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.net.Uri;
 import android.os.SystemClock;
 import androidx.annotation.RequiresApi;
 import io.github.libxposed.api.XposedInterface;
@@ -85,9 +83,10 @@ final class MyDevicesBridge {
     private volatile boolean queryHookReady;
 
     private volatile MyDevicesCardCodec.CardSnapshot latestSnapshot;
-    private volatile File customIconFile;
-    private volatile String customIconHash = "";
-    private volatile String customIconDeviceId = "";
+    private record CachedIcon(String deviceId, String hash, File file) {
+        boolean availableOnWorker() { return file.isFile() && file.length() > 64; }
+    }
+    private volatile CachedIcon customIcon;
     private volatile Object capturedObserver;
     private volatile Object capturedConfigManager;
     private volatile Field configManagerMapField;
@@ -96,7 +95,7 @@ final class MyDevicesBridge {
     private volatile Object virtualDeviceApp;
     private volatile Object virtualDeviceAppConfig;
     private volatile long lastQueryLogElapsedMs;
-    private volatile long lastIconPullElapsedMs;
+    private volatile long lastIconCheckElapsedMs;
     private Method observerOnAdd;
     private Method observerOnUpdated;
     private Method observerOnRemoved;
@@ -129,8 +128,7 @@ final class MyDevicesBridge {
         if (queryCls != null) {
             queryHookReady = installProviderQueryHooks(queryCls);
         }
-        installPluginLookupHook();
-        installIconConverterHooks();
+        installIconHooks();
         ProbeLog.info("MYDEVICES_EARLY_HOOK source=MY_DEVICES result="
                 + (supportHookReady && configHookReady && observerHookReady && queryHookReady ? "APPLIED" : "UNAVAILABLE"));
     }
@@ -223,8 +221,7 @@ final class MyDevicesBridge {
     private void installControlCenterRoute() {
         try {
             Class<?> device = loadClass(IDEVICE_CLASS);
-            Method getId = HostContract.instance(device, "getMyDeviceId", String.class);
-            Method getPkg = HostContract.instance(device, "getDeviceAppPackage", String.class);
+            DeviceIdentity identity = DeviceIdentity.resolve(device);
             MyDevicesControlCenterRoute route = new MyDevicesControlCenterRoute(
                     loadClass("com.oplus.mydevices.domain.entities.plugin.ClickEvent"),
                     loadClass("com.oplus.mydevices.domain.entities.plugin.ClickParam"));
@@ -246,8 +243,8 @@ final class MyDevicesBridge {
                         || chain.getArg(0) == null) return result;
                 try {
                     Object value = chain.getArg(0);
-                    List<?> redirected = route.redirect((String) getId.invoke(value),
-                            (String) getPkg.invoke(value), VIRTUAL_PKG, isNativePanelRouteActive()
+                    List<?> redirected = route.redirect((String) identity.id().invoke(value),
+                            (String) identity.pkg().invoke(value), VIRTUAL_PKG, isNativePanelRouteActive()
                                     ? io.github.watchlink.healthsync.HealthSyncConfig.OHEALTH : MyDevicesControlCenterRoute.HOST_PACKAGE, events);
                     if (redirected != events) ProbeLog.info("MYDEVICES_CONTROL_CENTER_ROUTE_APPLIED");
                     return redirected;
@@ -525,83 +522,98 @@ final class MyDevicesBridge {
         }
     }
 
-    private void installPluginLookupHook() {
+    /** The control center and icon converters both receive IDevice. */
+    record DeviceIdentity(Method pkg, Method id) {
+        static DeviceIdentity resolve(Class<?> device) throws NoSuchMethodException {
+            return new DeviceIdentity(HostContract.instance(device, "getDeviceAppPackage", String.class),
+                    HostContract.instance(device, "getMyDeviceId", String.class));
+        }
+
+        boolean matches(Object device, MyDevicesCardCodec.CardSnapshot watch) {
+            if (device == null || watch == null || !watch.valid()) return false;
+            try {
+                return VIRTUAL_PKG.equals(pkg.invoke(device)) && watch.deviceId().equals(id.invoke(device));
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                return false;
+            }
+        }
+    }
+
+    /** MyDevices 17.25.30 classes.dex, main process, onPackageReady loader. */
+    private void installIconHooks() {
+        Class<?> device;
+        DeviceIdentity identity;
         try {
-            Class<?> ktCls = loadClass(DEVICE_INFO_KT_CLASS);
-            Class<?> iDeviceCls = loadClass(IDEVICE_CLASS);
-            Method getPkg = iDeviceCls.getMethod("getPackageName");
-            Method getId = iDeviceCls.getMethod("getId");
-            Method lookup = ktCls.getDeclaredMethod("getPluginLookupPackage", iDeviceCls);
+            device = loadIconClass(IDEVICE_CLASS);
+            identity = DeviceIdentity.resolve(device);
+        } catch (Throwable error) {
+            ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=ICON_IDENTITY", error);
+            return;
+        }
+        try {
+            Method lookup = loadIconClass(DEVICE_INFO_KT_CLASS).getDeclaredMethod("getPluginLookupPackage", device);
+            if (!Modifier.isStatic(lookup.getModifiers()) || lookup.getReturnType() != String.class)
+                throw new NoSuchMethodException("Unexpected plugin lookup contract");
             hook("mydevices.icon.plugin.pkg", lookup, chain -> {
-                if (active && isCardEnabled() && isVirtualDevice(chain.getArg(0), getPkg, getId)) {
+                if (active && isCardEnabled() && identity.matches(chain.getArg(0), latestSnapshot)) {
                     return TargetProfile.MY_DEVICES.packageName;
                 }
                 return chain.proceed();
             });
-        } catch (Throwable ignored) {}
-    }
-
-    private void installIconConverterHooks() {
+        } catch (Throwable error) {
+            ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=ICON_PLUGIN", error);
+        }
         try {
-            Class<?> converterCls = loadClass(DEVICE_ICON_CONVERTER_CLASS);
-            Class<?> iDeviceCls = loadClass(IDEVICE_CLASS);
-            Method getPkg = iDeviceCls.getMethod("getPackageName");
-            Method getId = iDeviceCls.getMethod("getId");
-
-            try {
-                Method getIconFile = converterCls.getDeclaredMethod("getIconFileByRawUri", iDeviceCls);
-                hook("mydevices.icon.file", getIconFile, chain -> {
-                    File icon = currentCustomIconFile();
-                    if (active && isCardEnabled() && icon != null
-                            && customIconDeviceId.equals(safeInvoke(getId, chain.getArg(0)))) {
-                        return icon;
-                    }
-                    return chain.proceed();
-                });
-            } catch (NoSuchMethodException ignored) {}
-
-            try {
-                Method convertUri = converterCls.getDeclaredMethod("convertIconUri", iDeviceCls);
-                hook("mydevices.icon.uri", convertUri, chain -> {
-                    File icon = currentCustomIconFile();
-                    if (active && isCardEnabled() && icon != null
-                            && customIconDeviceId.equals(safeInvoke(getId, chain.getArg(0)))) {
-                        return customIconContentUri(icon);
-                    }
-                    return chain.proceed();
-                });
-            } catch (NoSuchMethodException ignored) {}
-
-            try {
-                Method getBitmap = converterCls.getDeclaredMethod("getDeviceBitmapIcon", iDeviceCls, int.class);
-                hook("mydevices.icon.bitmap", getBitmap, chain -> {
-                    File icon = currentCustomIconFile();
-                    if (active && isCardEnabled() && icon != null
-                            && customIconDeviceId.equals(safeInvoke(getId, chain.getArg(0)))) {
-                        try {
-                            Bitmap bmp = BitmapFactory.decodeFile(icon.getAbsolutePath());
-                            if (bmp != null) return bmp;
-                        } catch (Throwable ignored) {}
-                    }
-                    return chain.proceed();
-                });
-            } catch (NoSuchMethodException ignored) {}
-        } catch (Throwable ignored) {}
+            Class<?> converter = loadIconClass(DEVICE_ICON_CONVERTER_CLASS);
+            Method file = HostContract.declaredInstance(converter, "getIconFileByRawUri", File.class, device);
+            Method uri = HostContract.declaredInstance(converter, "convertIconUri", String.class, device);
+            hook("mydevices.icon.file", file, chain -> {
+                File icon = iconForDevice(identity, chain.getArg(0));
+                return icon != null ? icon : chain.proceed();
+            });
+            hook("mydevices.icon.uri", uri, chain -> {
+                File icon = iconForDevice(identity, chain.getArg(0));
+                return icon != null ? customIconContentUri(icon) : chain.proceed();
+            });
+            // The OEM bitmap method calls getIconFileByRawUri and decodes at the requested size.
+            // Keep the original decoder and avoid file reads and bitmap allocations in our hooks.
+            module.deoptimize(HostContract.declaredInstance(converter, "getDeviceBitmapIcon",
+                    Bitmap.class, device, int.class));
+            ProbeLog.info("MYDEVICES_CARD_HOOK_READY source=MY_DEVICES operation=ICON_CONVERTER");
+        } catch (Throwable error) {
+            ProbeLog.failure("MYDEVICES_CARD_HOOK_FAILED source=MY_DEVICES operation=ICON_CONVERTER", error);
+        }
     }
 
-    private static boolean isVirtualDevice(Object dev, Method getPkg, Method getId) {
-        if (dev == null) return false;
-        Object pkg = safeInvoke(getPkg, dev);
-        if (VIRTUAL_PKG.equals(pkg)) return true;
-        Object id = safeInvoke(getId, dev);
-        return id instanceof String s && s.startsWith(MyDevicesCardCodec.DEVICE_ID_PREFIX);
+    private Class<?> loadIconClass(String name) throws ClassNotFoundException {
+        Class<?> cls = loadClass(name);
+        if (cls.getClassLoader() != loader) throw new ClassNotFoundException(name);
+        return cls;
     }
 
-    private File currentCustomIconFile() {
-        File f = customIconFile;
-        MyDevicesCardCodec.CardSnapshot snap = latestSnapshot;
-        return snap != null && snap.deviceId().equals(customIconDeviceId)
-                && f != null && f.isFile() && f.length() > 64 ? f : null;
+    private File iconForDevice(DeviceIdentity identity, Object device) {
+        var watch = latestSnapshot;
+        File file = currentCustomIconFile(watch);
+        return active && file != null && isCardEnabled() && identity.matches(device, watch) ? file : null;
+    }
+
+    private File currentCustomIconFile(MyDevicesCardCodec.CardSnapshot watch) {
+        CachedIcon icon = customIcon;
+        return watch != null && icon != null && icon.deviceId().equals(watch.deviceId()) ? icon.file() : null;
+    }
+
+    private void clearCachedIcon() {
+        customIcon = null;
+        SharedPreferences prefs = cachePrefs;
+        if (prefs != null) prefs.edit().remove("iconHash").remove("iconFileName").remove("iconDeviceId").apply();
+    }
+
+    // The system may evict cache/device_image while MyDevices is alive. Keep file I/O off its query hooks.
+    private void checkIconOnWorker() {
+        if (!active || !isCardEnabled()) return;
+        CachedIcon icon = customIcon;
+        if (icon != null && !icon.availableOnWorker()) clearCachedIcon();
+        if (currentCustomIconFile(latestSnapshot) == null) requestPullSafe();
     }
 
     /**
@@ -636,7 +648,9 @@ final class MyDevicesBridge {
                 || hash == null || hash.isEmpty() || !hash.matches("[A-Za-z0-9_-]{4,32}")) {
             return;
         }
-        if (hash.equals(customIconHash) && currentCustomIconFile() != null) return;
+        CachedIcon previous = customIcon;
+        if (previous != null && hash.equals(previous.hash()) && deviceId.equals(previous.deviceId())
+                && previous.availableOnWorker()) return;
         File dir = iconCacheDir(ctx);
         if (dir == null || !dir.isDirectory()) return;
         String ext = detectIconExtension(pngBytes);
@@ -664,9 +678,7 @@ final class MyDevicesBridge {
                 }
             }
         }
-        customIconFile = target;
-        customIconHash = hash;
-        customIconDeviceId = deviceId;
+        customIcon = new CachedIcon(deviceId, hash, target);
         ProbeLog.info("MYDEVICES_ICON_SAVED source=MY_DEVICES");
         SharedPreferences prefs = cachePrefs;
         if (prefs != null) {
@@ -695,9 +707,7 @@ final class MyDevicesBridge {
             if (!MyDevicesIconCache.belongsTo(deviceId, savedName)) return;
             File f = new File(dir, savedName);
             if (f.isFile() && f.length() > 64) {
-                customIconFile = f;
-                customIconHash = hash;
-                customIconDeviceId = deviceId;
+                customIcon = new CachedIcon(deviceId, hash, f);
             }
         } catch (RuntimeException ignored) {}
     }
@@ -727,28 +737,25 @@ final class MyDevicesBridge {
                                 MyDevicesCardCodec.CardSnapshot snap = MyDevicesWire.fromSyncIntent(intent);
                                 if (snap == null) return;
                                 var previous = latestSnapshot;
-                                String previousIcon = customIconHash;
+                                CachedIcon previousIcon = customIcon;
                                 latestSnapshot = snap;
                                 byte[] iconPng = intent.getByteArrayExtra(MyDevicesWire.EXTRA_ICON_PNG);
                                 String iconHash = intent.getStringExtra(MyDevicesWire.EXTRA_ICON_HASH);
                                 if (iconPng != null && iconHash != null) {
                                     persistCustomIcon(snap.deviceId(), iconPng, iconHash);
-                                } else if(intent.getBooleanExtra(MyDevicesWire.EXTRA_ICON_CLEAR,false)) {
-                                    customIconFile=null;customIconHash="";customIconDeviceId="";
-                                    if(cachePrefs!=null)cachePrefs.edit().remove("iconHash").remove("iconFileName").remove("iconDeviceId").apply();
+                                } else if (intent.getBooleanExtra(MyDevicesWire.EXTRA_ICON_CLEAR, false)
+                                        || previousIcon != null && !previousIcon.availableOnWorker()) {
+                                    clearCachedIcon();
                                 }
-                                if (snap != null) {
-                                    latestSnapshot = snap;
-                                    writeCachedSnapshot(snap);
-                                    if (isCardEnabled()) {
-                                        syncConfigMap(true);
-                                        pushObserverStateLocked();
-                                        if (controlCenter != null && (previous == null || !previous.deviceId().equals(snap.deviceId())
-                                                || previous.batteryPercent()!=snap.batteryPercent() || previous.charging()!=snap.charging()
-                                                || previous.connected()!=snap.connected() || !previous.watchName().equals(snap.watchName())
-                                                || !previousIcon.equals(customIconHash))) controlCenter.snapshotChanged();
-                                        ProbeLog.info("MYDEVICES_CARD_UPDATED source=MY_DEVICES");
-                                    }
+                                writeCachedSnapshot(snap);
+                                if (isCardEnabled()) {
+                                    syncConfigMap(true);
+                                    pushObserverStateLocked();
+                                    if (controlCenter != null && (previous == null || !previous.deviceId().equals(snap.deviceId())
+                                            || previous.batteryPercent()!=snap.batteryPercent() || previous.charging()!=snap.charging()
+                                            || previous.connected()!=snap.connected() || !previous.watchName().equals(snap.watchName())
+                                            || previousIcon != customIcon)) controlCenter.snapshotChanged();
+                                    ProbeLog.info("MYDEVICES_CARD_UPDATED source=MY_DEVICES");
                                 }
                             } catch (RuntimeException ignored) {
                             } finally {
@@ -830,13 +837,11 @@ final class MyDevicesBridge {
     private String currentDeviceJson() {
         MyDevicesCardCodec.CardSnapshot snap = ensureSnapshot();
         if (snap == null || !snap.valid()) return "";
-        File icon = currentCustomIconFile();
-        if (icon == null) {
-            long now = SystemClock.elapsedRealtime();
-            if (now - lastIconPullElapsedMs >= 10_000L) {
-                lastIconPullElapsedMs = now;
-                try { worker.execute(this::requestPullSafe); } catch (RuntimeException ignored) {}
-            }
+        File icon = currentCustomIconFile(snap);
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastIconCheckElapsedMs >= 10_000L) {
+            lastIconCheckElapsedMs = now;
+            try { worker.execute(this::checkIconOnWorker); } catch (java.util.concurrent.RejectedExecutionException ignored) {}
         }
         String iconUri = icon != null ? customIconContentUri(icon) : null;
         return MyDevicesCardCodec.toDeviceDataJson(snap, VIRTUAL_PKG, iconUri);

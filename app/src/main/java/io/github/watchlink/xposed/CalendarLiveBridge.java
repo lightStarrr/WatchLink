@@ -2,6 +2,7 @@ package io.github.watchlink.xposed;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -11,6 +12,7 @@ import io.github.watchlink.alarm.probe.ProbeLog;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -23,7 +25,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @RequiresApi(34)
 final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
-    private static final String NOTIFICATION_INFO_INTERFACE = "com.android.calendar.alerts.INotificationInfo";
     private static final String TASK_NOTIFICATION_INFO_CLASS = "com.android.calendar.alerts.TaskNotificationInfo";
     private static final String TODO_FALLBACK_TITLE = "待办提醒";
     private static final long VERIFY_TIMEOUT_MS = 2_500L;
@@ -41,6 +42,8 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
 
     private final Method titleGetter;
     private final Method targetIdGetter;
+    private final Class<?> beanType;
+    private final CalendarPostedAlert posted;
     private final Method stopRingNoArgMethod;
     private final Method listenerDismissMethod;
     private final Method listenerSnoozeMethod;
@@ -55,6 +58,8 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
     // Optional unobfuscated Fluid Cloud card controls (course strong reminders on ColorOS 16+).
     private Object fluidManagerInstance;
     private Method fluidGetForceCards;
+    private Class<?> fluidProxy, fluidForceCard;
+    private Field fluidDelegate;
     private Object fluidRingtoneInstance;
     private Method fluidStopRingtone;
 
@@ -71,9 +76,11 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
         this.ownerUid = installer.ownerUid();
         this.symbols = symbols;
 
-        Class<?> dataBean = installer.target(symbols.dataBeanClass());
-        this.titleGetter = installer.method(dataBean, symbols.titleGetter(), String.class, false);
-        this.targetIdGetter = installer.method(dataBean, symbols.targetIdGetter(), long.class, false);
+        beanType = installer.target(symbols.dataBeanClass());
+        posted = symbols.service() == null ? null : new CalendarPostedAlert(installer, symbols);
+        Class<?> metadata = posted == null ? beanType : installer.target(CalendarSymbolResolver.INFO);
+        this.titleGetter = installer.method(metadata, symbols.titleGetter(), String.class, false);
+        this.targetIdGetter = installer.method(metadata, symbols.targetIdGetter(), long.class, false);
 
         Method stopNoArg = null, lDismiss = null, lSnooze = null, lockDismiss = null, lockSnooze = null;
         Method topDismiss = null, topSnooze = null;
@@ -86,7 +93,8 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
                 Class<?> lockScreen = installer.target(CalendarSymbolResolver.LOCK_SCREEN);
                 Class<?> topWindow = installer.target(symbols.topWindowClass());
 
-                stopNoArg = installer.staticMethod(controller, symbols.stopRingNoArgMethod(), void.class);
+                if (posted == null)
+                    stopNoArg = installer.staticMethod(controller, symbols.stopRingNoArgMethod(), void.class);
                 lDismiss = listener.getMethod(symbols.listenerDismissMethod());
                 lSnooze = listener.getMethod(symbols.listenerSnoozeMethod());
 
@@ -127,6 +135,21 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
 
     private void resolveOptionalFluidControls(AlarmObserverInstaller installer) {
         try {
+            // 17.9.0 stores a Kotlin proxy in FluidSeedingManager's active card map.
+            String cards = "com.android.calendar.seedling.notificationfluidcard.card.";
+            fluidProxy = installer.target(cards + "FluidSeedingCardProxy");
+            fluidForceCard = installer.target(cards + "ForceReminderCard");
+            Class<?> contract = installer.target(cards + "IFluidSeedingCard");
+            Field delegate = fluidProxy.getDeclaredField("$$delegate_0");
+            if (delegate.getType() == contract && delegate.isSynthetic() && Modifier.isFinal(delegate.getModifiers())
+                    && !Modifier.isStatic(delegate.getModifiers()) && contract.isAssignableFrom(fluidForceCard)) {
+                delegate.setAccessible(true);
+                fluidDelegate = delegate;
+            }
+        } catch (ReflectiveOperationException | LinkageError ignored) {
+            // Versions exposing the concrete card directly do not need the proxy.
+        }
+        try {
             Class<?> mgr = installer.target(CalendarSymbolResolver.FLUID_MANAGER);
             Field inst = mgr.getDeclaredField("INSTANCE");
             inst.setAccessible(true);
@@ -154,13 +177,14 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
 
     void install(AlarmObserverInstaller installer, HostSettings settings, HostStartupCapture early) throws ReflectiveOperationException {
         Class<?> controller = installer.target(symbols.controllerClass());
-        Class<?> dataBean = installer.target(symbols.dataBeanClass());
-        Class<?> fluidCheck = installer.target(symbols.fluidCheckInterface());
-        Class<?> listener = installer.target(symbols.listenerInterface());
         Class<?> lockScreen = installer.target(CalendarSymbolResolver.LOCK_SCREEN);
 
-        Method showUi = installer.staticMethod(controller, symbols.showUiMethod(), boolean.class,
-                Context.class, dataBean, fluidCheck, listener);
+        Method showUi = posted == null
+                ? installer.staticMethod(controller, symbols.showUiMethod(), boolean.class,
+                    Context.class, beanType, installer.target(symbols.fluidCheckInterface()),
+                    installer.target(symbols.listenerInterface()))
+                : installer.method(installer.target(CalendarSymbolResolver.FORCE_ALERT_SERVICE),
+                    symbols.showUiMethod(), int.class, false, Intent.class, int.class, int.class);
         Method stopRing = installer.staticMethod(controller, symbols.stopRingMethod(), void.class, boolean.class);
         Method lockOnCreate = lockScreen.getDeclaredMethod("onCreate", Bundle.class);
         Method lockOnDestroy = lockScreen.getDeclaredMethod("onDestroy");
@@ -172,9 +196,11 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
         if (early != null && early.matches(showUi, stopRing)) {
             early.attach((key, event) -> {
                 if (closed.get()) return;
-                if ("ring".equals(key)) {
+                if (key.startsWith("service:") && posted != null) {
+                    onPosted(event.args()[0], event.at(), event.elapsed());
+                } else if ("ring".equals(key)) {
                     if (event == null) stopped();
-                    else shown(event.args()[1], event.args()[3], event.at(), event.elapsed());
+                    else shown(event.args()[1], event.args()[3], null, event.at(), event.elapsed());
                 } else if ("lock".equals(key)) {
                     activeLockScreen = new WeakReference<>(event != null && event.owner() instanceof Activity a ? a : null);
                 }
@@ -183,7 +209,9 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
         }
         if (early != null) early.close();
         installer.observe("calendar.force.show", showUi, (chain, result) -> {
-            if (Boolean.TRUE.equals(result)) shown(chain.getArg(1), chain.getArg(3),
+            if (posted != null) onPosted(CalendarPostedAlert.info(chain.getArg(0)),
+                    System.currentTimeMillis(), SystemClock.elapsedRealtime());
+            else if (Boolean.TRUE.equals(result)) shown(chain.getArg(1), chain.getArg(3), null,
                     System.currentTimeMillis(), SystemClock.elapsedRealtime());
         });
         installer.observe("calendar.force.stop", stopRing, (chain, result) -> {
@@ -203,27 +231,58 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
         });
     }
 
-    private void shown(Object bean, Object listenerObj, long wall, long elapsed) {
-        if (bean == null) return;
+    private void onPosted(Object info, long wall, long elapsed) {
+        if (info == null || closed.get()) return;
+        // Startup replay may run on WatchLink's installer worker. Calendar owns this state on main.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> onPosted(info, wall, elapsed));
+            return;
+        }
+        try {
+            if (!posted.current(info)) return;
+            CalendarActionTarget old = liveTarget;
+            if (old != null && old.postedInfo() == info) return;
+            CalendarActionTarget.Binding binding = actionsResolved() ? postedBinding(info) : null;
+            shown(binding == null ? null : binding.bean(), binding == null ? null : binding.listener(),
+                    info, wall, elapsed);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failed) {
+            ProbeLog.failure("CALENDAR_POSTED_ALERT_FAILED", failed);
+        }
+    }
+
+    private CalendarActionTarget.Binding postedBinding(Object info) throws IllegalAccessException {
+        Class<?> listener = listenerDismissMethod.getDeclaringClass();
+        var lock = CalendarActionTarget.binding(lockScreenDismissMethod.getDeclaringClass(), null, listener, beanType);
+        Object window = topWindowInstanceField.get(null);
+        var top = window == null ? null : CalendarActionTarget.binding(window.getClass(), window, listener, beanType);
+        boolean matchesLock = lock != null && notificationInfo(lock.listener()) == info;
+        boolean matchesTop = top != null && notificationInfo(top.listener()) == info;
+        if (matchesLock == matchesTop) return null;
+        return matchesLock ? lock : top;
+    }
+
+    private void shown(Object bean, Object listenerObj, Object postedInfo, long wall, long elapsed) {
+        Object metadata = postedInfo == null ? bean : postedInfo;
+        if (metadata == null) return;
         String title = null;
         long targetId = 0L;
-        try { title = (String) titleGetter.invoke(bean); } catch (Exception ignored) {}
+        try { title = (String) titleGetter.invoke(metadata); } catch (Exception ignored) {}
         try {
-            Object rawId = targetIdGetter.invoke(bean);
+            Object rawId = targetIdGetter.invoke(metadata);
             if (rawId instanceof Long l) targetId = l;
         } catch (Exception ignored) {}
-        Object info = notificationInfo(listenerObj);
+        Object info = postedInfo != null ? postedInfo : notificationInfo(listenerObj);
         boolean isTodo = info != null && TASK_NOTIFICATION_INFO_CLASS.equals(info.getClass().getName());
         if (isTodo && (title == null || title.trim().isEmpty())) {
             title = TODO_FALLBACK_TITLE;
         }
         CalendarActionTarget old = liveTarget;
-        if (old != null && old.sameArguments(bean, listenerObj)) return;
+        if (postedInfo == null && old != null && old.sameArguments(bean, listenerObj)) return;
         CalendarActionTarget.Occurrence occurrence = null;
         try { occurrence = CalendarActionTarget.Occurrence.read(info); }
         catch (ReflectiveOperationException | RuntimeException ignored) { /* Other native surfaces remain usable. */ }
         if (occurrence != null && occurrence.id() != targetId) occurrence = null;
-        CalendarActionTarget target = new CalendarActionTarget(bean, listenerObj, occurrence);
+        CalendarActionTarget target = new CalendarActionTarget(bean, listenerObj, occurrence, postedInfo);
         liveTarget = target;
         String kind = isTodo ? "TODO" : "EVENT";
         String key = kind + ":" + targetId + "@" + (wall / 5_000L);
@@ -309,17 +368,19 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
 
     private String dispatchOnMain(CalendarActionTarget target, boolean snooze) {
         try {
+            if (posted != null && !posted.current(target.postedInfo())) return null;
             List<?> cards = activeFluidCards();
             Object card = target.matchingCard(cards, this::cardOccurrence);
             if (card != null && isLive(target)) {
                 if (snooze) {
                     card.getClass().getMethod("laterReminder").invoke(card);
-                    if (!isLive(target) || target.matchingCard(activeFluidCards(), this::cardOccurrence) != card)
+                    if (!isLive(target) || (posted != null && !posted.current(target.postedInfo()))
+                            || target.matchingCard(activeFluidCards(), this::cardOccurrence) != card)
                         return "FLUID_CARD";
                 }
                 card.getClass().getMethod("closeFluidCard").invoke(card);
                 List<?> remaining = activeFluidCards();
-                if (isLive(target) && remaining != null
+                if (isLive(target) && remaining != null && (posted == null || posted.current(target.postedInfo()))
                         && remaining.stream().allMatch(other -> other == card)) stopFluidRingtoneQuietly();
                 return "FLUID_CARD";
             }
@@ -328,7 +389,6 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
             Activity lock = activeLockScreen.get();
             boolean lockShowing = lock != null && !lock.isFinishing() && !lock.isDestroyed();
             Class<?> listenerType = listenerDismissMethod.getDeclaringClass();
-            Class<?> beanType = titleGetter.getDeclaringClass();
             if (lockShowing && target.ownsUi(lock, listenerType, beanType, true) && isLive(target)) {
                 (snooze ? lockScreenSnoozeMethod : lockScreenDismissMethod).invoke(lock);
                 return "LOCK_SCREEN";
@@ -339,7 +399,9 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
                 (snooze ? topWindowSnoozeMethod : topWindowDismissMethod).invoke(top);
                 return "TOP_WINDOW";
             }
-            if (lockShowing || topShowing || !isLive(target)) return null;
+            // The service can replace a window's bean without replacing its listener.
+            // Never act on a detached listener after its matching UI has gone away.
+            if (posted != null || lockShowing || topShowing || !isLive(target)) return null;
             Object listener = target.listener();
             if (listener != null) {
                 (snooze ? listenerSnoozeMethod : listenerDismissMethod).invoke(listener);
@@ -356,6 +418,11 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
     private CalendarActionTarget.Occurrence cardOccurrence(Object card) throws ReflectiveOperationException {
         // Same model lookup as ForceReminderCard.laterReminder() on ColorOS Calendar 17.6.30.
         if (card == null || fluidManagerInstance == null) return null;
+        if (card.getClass() == fluidProxy) {
+            if (fluidDelegate == null) return null;
+            card = fluidDelegate.get(card);
+            if (card == null || card.getClass() != fluidForceCard) return null;
+        }
         Object seed = card.getClass().getMethod("getNowCard").invoke(card);
         if (seed == null) return null;
         String id = (String) seed.getClass().getMethod("getServiceInstanceId").invoke(seed);
@@ -404,7 +471,7 @@ final class CalendarLiveBridge implements CalendarDailyAlarms.ActionExecutor {
         try {
             for (Field field : listenerObj.getClass().getDeclaredFields()) {
                 Class<?> fieldType = field.getType();
-                if (NOTIFICATION_INFO_INTERFACE.equals(fieldType.getName())
+                if (CalendarSymbolResolver.INFO.equals(fieldType.getName())
                         || TASK_NOTIFICATION_INFO_CLASS.equals(fieldType.getName())) {
                     field.setAccessible(true);
                     Object info = field.get(listenerObj);

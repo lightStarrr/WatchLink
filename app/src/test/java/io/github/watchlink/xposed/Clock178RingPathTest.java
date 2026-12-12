@@ -25,6 +25,10 @@ public class Clock178RingPathTest {
         return fixture("WATCHLINK_CLOCK_179_APK", "时钟_17.9.10.apk");
     }
 
+    static File clock1792Apk() {
+        return fixture("WATCHLINK_CLOCK_1792_APK", "时钟_17.9.2.apk");
+    }
+
     private static File fixture(String variable, String file) {
         String path = System.getenv(variable);
         File apk = new File(path == null ? file : path);
@@ -39,6 +43,10 @@ public class Clock178RingPathTest {
 
     @Test public void clock179PassesItsActiveRingingInstanceToTheThreeArgumentKlaxon() throws Exception {
         assertRingPath(clock179Apk(), "Lt7;");
+    }
+
+    @Test public void clock1792PassesItsActiveRingingInstanceToTheThreeArgumentKlaxon() throws Exception {
+        assertRingPath(clock1792Apk(), "Lr7;");
     }
 
     private static void assertRingPath(File file, String occurrence) throws Exception {

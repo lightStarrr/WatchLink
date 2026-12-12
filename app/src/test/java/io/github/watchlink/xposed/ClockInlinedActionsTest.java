@@ -44,6 +44,10 @@ public class ClockInlinedActionsTest {
         verifyResolvedActions(Clock178RingPathTest.clock179Apk(), "Lt7;", "Li3;");
     }
 
+    @Test public void clock1792ActionsOperateOnTheSameScheduleWithOppositeStopFlags() throws Exception {
+        verifyResolvedActions(Clock178RingPathTest.clock1792Apk(), "Lr7;", "Lh3;");
+    }
+
     private static void verifyResolvedActions(File apk, String occurrence, String model) throws Exception {
         var symbols = ClockSymbolResolver.scanApk(apk.getPath());
         assertNotNull(symbols);

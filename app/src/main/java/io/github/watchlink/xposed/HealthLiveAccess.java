@@ -1,5 +1,6 @@
 package io.github.watchlink.xposed;
 
+import androidx.annotation.RequiresApi;
 import io.github.watchlink.live.LiveWindowPayload;
 import io.github.watchlink.live.PantanalFluidParser;
 import java.lang.reflect.Method;
@@ -14,6 +15,7 @@ final class HealthLiveAccess {
         this.application = application;
     }
 
+    @RequiresApi(34)
     static HealthLiveAccess resolve(AlarmObserverInstaller installer, HealthSymbolResolver.Symbols symbols) {
         HealthWechatSymbols names = HealthWechatSymbols.resolve(symbols);
         if (names == null) return null;

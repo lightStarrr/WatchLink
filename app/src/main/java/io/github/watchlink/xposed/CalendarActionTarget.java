@@ -21,13 +21,21 @@ final class CalendarActionTarget {
 
     private final WeakReference<Object> nativeBean;
     private final WeakReference<Object> nativeListener;
+    private final WeakReference<Object> postedInfo;
     final Occurrence occurrence;
 
     CalendarActionTarget(Object bean, Object listener, Occurrence occurrence) {
+        this(bean, listener, occurrence, null);
+    }
+
+    CalendarActionTarget(Object bean, Object listener, Occurrence occurrence, Object info) {
         nativeBean = new WeakReference<>(bean);
         nativeListener = new WeakReference<>(listener);
+        postedInfo = new WeakReference<>(info);
         this.occurrence = occurrence;
     }
+
+    Object postedInfo() { return postedInfo.get(); }
 
     boolean sameArguments(Object bean, Object listener) {
         return nativeBean.get() == bean && nativeListener.get() == listener;
@@ -50,28 +58,36 @@ final class CalendarActionTarget {
         return match;
     }
 
-    // Calendar 17.6.30 binds both objects as static fields on the lock screen and as
-    // instance fields on the top window. Renames are safe; missing/ambiguous fields fail closed.
-    boolean ownsUi(Object ui, Class<?> listenerType, Class<?> beanType, boolean staticFields) throws IllegalAccessException {
-        Object listener = nativeListener.get();
-        Object bean = nativeBean.get();
-        if (ui == null || listener == null || bean == null) return false;
-        boolean boundListener = false, boundBean = false;
-        for (Class<?> type = ui.getClass(); type != null && type.getClassLoader() == ui.getClass().getClassLoader();
+    record Binding(Object bean, Object listener) {}
+
+    // Lock binds static fields. The top window holds instance fields, with a concrete
+    // listener in 17.9.0. Reject multiple candidates, including hidden superclass fields.
+    static Binding binding(Class<?> owner, Object ui, Class<?> listenerType, Class<?> beanType)
+            throws IllegalAccessException {
+        Field listener = null, bean = null;
+        for (Class<?> type = owner; type != null && type.getClassLoader() == owner.getClassLoader();
              type = type.getSuperclass()) {
             for (Field field : type.getDeclaredFields()) {
-                if (Modifier.isStatic(field.getModifiers()) != staticFields) continue;
-                if (field.getType() == listenerType) {
-                    field.setAccessible(true);
-                    if (boundListener || field.get(ui) != listener) return false;
-                    boundListener = true;
+                if (Modifier.isStatic(field.getModifiers()) != (ui == null)) continue;
+                if (listenerType.isAssignableFrom(field.getType())) {
+                    if (listener != null) return null;
+                    listener = field;
                 } else if (field.getType() == beanType) {
-                    field.setAccessible(true);
-                    if (boundBean || field.get(ui) != bean) return false;
-                    boundBean = true;
+                    if (bean != null) return null;
+                    bean = field;
                 }
             }
         }
-        return boundBean && boundListener;
+        if (listener == null || bean == null) return null;
+        listener.setAccessible(true);
+        bean.setAccessible(true);
+        Object data = bean.get(ui), callback = listener.get(ui);
+        return data == null || callback == null ? null : new Binding(data, callback);
+    }
+
+    boolean ownsUi(Object ui, Class<?> listenerType, Class<?> beanType, boolean staticFields) throws IllegalAccessException {
+        if (ui == null) return false;
+        Binding binding = binding(ui.getClass(), staticFields ? null : ui, listenerType, beanType);
+        return binding != null && sameArguments(binding.bean, binding.listener);
     }
 }

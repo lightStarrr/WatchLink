@@ -111,7 +111,9 @@ final class ClockCountdownBridge extends BroadcastReceiver {
             throws ReflectiveOperationException {
         Class<?> view = installer.target(ClockTimerSymbolResolver.VIEW);
         Class<?> sound = installer.target(ClockTimerSymbolResolver.KLAXON);
-        Method show = installer.method(view, symbols.show(), void.class, false, Context.class, Intent.class);
+        Method show = symbols.expanded()
+                ? installer.method(view, symbols.show(), void.class, false, view, Intent.class, String.class, String.class)
+                : installer.method(view, symbols.show(), void.class, false, Context.class, Intent.class);
         Method viewCommand = installer.method(view, "onStartCommand", int.class, false, Intent.class, int.class, int.class);
         Method soundStart = installer.method(sound, "onStartCommand", int.class, false, Intent.class, int.class, int.class);
         Method destroy = installer.method(sound, "onDestroy", void.class, false);
@@ -127,8 +129,12 @@ final class ClockCountdownBridge extends BroadcastReceiver {
         restartVerified = nativeStop != null && symbols.restart();
         if (early != null && early.matches(show, null)) { startup = early; return; }
         if (early != null) early.close();
-        installer.observe("timer.clock.ringing", show, (chain, result) ->
-                shown(chain.getThisObject(), (Intent) chain.getArg(1)));
+        installer.observe("timer.clock.ringing", show, (chain, result) -> {
+            Object service = chain.getThisObject();
+            Intent intent = (Intent) chain.getArg(1);
+            if (symbols.expanded() && !matchesDisplay(service, chain.getArg(0), intent, chain.getArg(3))) return;
+            shown(service, intent);
+        });
         installer.observe("timer.clock.stop", viewCommand, (chain, result) -> {
             Intent intent = (Intent) chain.getArg(0);
             Ring ring = current;
@@ -148,6 +154,11 @@ final class ClockCountdownBridge extends BroadcastReceiver {
                 klaxon.clear();
             }
         });
+    }
+
+    static boolean matchesDisplay(Object service, Object context, Intent intent, Object index) {
+        return service == context && intent != null && index instanceof String id
+                && id.equals(intent.getStringExtra("timer_index"));
     }
 
     private void shown(Object service, Intent intent) {
