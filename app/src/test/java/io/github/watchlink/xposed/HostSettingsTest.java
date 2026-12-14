@@ -352,6 +352,33 @@ public class HostSettingsTest {
         assertFalse(wakeDnd.get());
     }
 
+    @Test public void stagingMirrorEnablesVersionedCancellationsWithoutRemoteDeletion() {
+        var phone = new HostSettings(null, new MemoryPrefs());
+        var daemonLocal = new MemoryPrefs();
+        var daemon = new HostSettings(null, daemonLocal);
+        assertFalse(daemon.shouldCaptureNotificationEvent(true));
+        phone.setLocalNotifyDisconnectStageFallback(true);
+        daemon.mirrorDisconnectStage(phone.isNotifyDisconnectStageEnabled());
+        assertTrue(daemon.shouldCaptureNotificationEvent(true));
+        assertFalse(daemon.shouldCaptureNotificationEvent(false));
+        assertFalse(daemon.isNotifyRemovalSyncEnabled());
+        var q = new io.github.watchlink.notify.DisconnectNotificationQueue<Long>(t -> t);
+        q.stage("K", 100L, 1, false);
+        assertFalse(q.cancelPosted("K", 0));
+        assertFalse(q.cancelPosted("K", 99));
+        assertTrue(q.cancelPosted("K", 100));
+        var restarted = new HostSettings(null, daemonLocal);
+        assertTrue(restarted.shouldCaptureNotificationEvent(true));
+        phone.setLocalNotifyDisconnectStageFallback(false);
+        restarted.mirrorDisconnectStage(phone.isNotifyDisconnectStageEnabled());
+        assertFalse(restarted.shouldCaptureNotificationEvent(true));
+        var remote = new MemoryPrefs();
+        remote.edit().putBoolean(WatchLinkPrefs.KEY_NOTIFY_DISCONNECT_STAGE_ENABLED, false).apply();
+        var explicitOff = new HostSettings(remote, daemonLocal);
+        explicitOff.mirrorDisconnectStage(true);
+        assertFalse(explicitOff.shouldCaptureNotificationEvent(true));
+    }
+
     @Test public void notifyDisconnectStageToggleDefaultsFalseAndNotifiesChanges() {
         var remote = new MemoryPrefs();
         var local = new MemoryPrefs();

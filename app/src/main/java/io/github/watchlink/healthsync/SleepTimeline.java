@@ -19,6 +19,18 @@ public final class SleepTimeline {
         return sleepDay.minusDays(1).atTime(20, 0).atZone(zone).toInstant().toEpochMilli();
     }
 
+    /** Choose the session before looking at any measurements. A missing measurement
+     * on the main session must not promote a nap to the nightly trend. */
+    static Map<Integer,Night> mainByDay(List<Night> nights) {
+        Map<Integer,Night> result = new TreeMap<>();
+        for (Night n : nights) {
+            if (n.unstagedMs() != 0 || n.sleepMinutes() == 0) continue;
+            result.merge(n.dateKey(), n, (first, next) ->
+                    first.sleepMinutes() >= next.sleepMinutes() ? first : next);
+        }
+        return result;
+    }
+
     public static long minuteOffset(long millis, ZoneId zone) {
         ZonedDateTime time = Instant.ofEpochMilli(millis).atZone(zone);
         return (time.getHour() < 20 ? time.getHour()+24 : time.getHour()) * 60L + time.getMinute();

@@ -1,9 +1,12 @@
 package io.github.watchlink.xposed;
 
+import io.github.watchlink.alarm.probe.DeviceToken;
 import io.github.watchlink.alarm.probe.TargetProfile;
+import io.github.watchlink.timer.TimerRing;
 import io.github.watchlink.validation.DailyAlarmWire;
 import io.github.watchlink.validation.HuaweiReminderService;
 import io.github.watchlink.validation.PhoneRingWire;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -33,13 +36,33 @@ final class DailyAlarmObservation {
         Seen(int reminder, long expires) { this.reminder = reminder; this.expires = expires; }
     }
 
+    // A clock DB snapshot can delay an alarm past an unrelated calendar or countdown OPEN.
+    private enum Stream { ALARM, CALENDAR, TIMER }
+    private final Map<Stream, Long> lastArm = new EnumMap<>(Stream.class);
     private final Map<String, Seen> recent = new HashMap<>();
-    private long lastArm = -1;
     private Session current;
     // Separate from active(): expiration must not erase the safety-close obligation.
     private Session safetyClose;
 
+    record Owner(TargetProfile source, String run, int reminder, String device, long start) {
+        boolean matches(TargetProfile source, String run, int reminder) {
+            return this.source == source && this.reminder == reminder && this.run.equals(run);
+        }
+
+        long remaining(long now) { return Math.max(0L, WINDOW - (now - start)); }
+
+        boolean matchesRoute(String connectedToken) {
+            if (device == null) return true; // The degraded service-only path has no SDK device ID.
+            if (connectedToken == null) return false;
+            try { return DeviceToken.of(device).equals(connectedToken); }
+            catch (Exception unavailable) { return false; }
+        }
+
+        @Override public String toString() { return "ReminderOwner(" + source + ")"; }
+    }
+
     private static final class Session {
+        final Owner owner;
         final TargetProfile source;
         final String run;
         final int reminder;
@@ -55,6 +78,7 @@ final class DailyAlarmObservation {
 
         Session(TargetProfile source, String run, int reminder, String device, String openIdentifier,
                 long wall, long elapsed, boolean sdkAvailable) {
+            this.owner = new Owner(source, run, reminder, device, elapsed);
             this.source = source;
             this.run = run;
             this.reminder = reminder;
@@ -73,7 +97,7 @@ final class DailyAlarmObservation {
         }
 
         boolean matches(TargetProfile source, String run, int reminder) {
-            return this.source == source && this.reminder == reminder && this.run.equals(run);
+            return owner.matches(source, run, reminder);
         }
     }
 
@@ -104,14 +128,19 @@ final class DailyAlarmObservation {
         boolean retry = seen != null && seen.retry != null
                 && sameOpen(seen.retry, source, run, reminder, at, start, identifier);
         if (seen != null && !retry) return null;
-        if (!retry && (recent.size() >= MAX_RECENT || start < lastArm)) return "UNAVAILABLE";
+        Stream stream = source == TargetProfile.CALENDAR ? Stream.CALENDAR
+                : TimerRing.timerNotice(reminder) ? Stream.TIMER : Stream.ALARM;
+        if ((!retry && recent.size() >= MAX_RECENT) || start < lastArm.getOrDefault(stream, -1L))
+            return "UNAVAILABLE";
         boolean usedId = recent.values().stream().anyMatch(item -> item != seen && item.reminder == reminder);
-        if (!usedId && current != null && !current.ending && !current.closed) return "BUSY";
+        // Only the worker may consume a pending close. An SDK callback expiring current
+        // between the worker's check and arm() must never let us overwrite its owner.
+        if (!usedId && safetyClose != null && !safetyClose.ending && !safetyClose.closed) return "BUSY";
         recent.put(run, new Seen(reminder, elapsed + WINDOW));
-        lastArm = Math.max(lastArm, start);
         if (usedId || (sdkAvailable && (device == null || device.isEmpty()))) {
             return "UNAVAILABLE";
         }
+        lastArm.put(stream, start);
         current = new Session(source, run, reminder, device, identifier, at, start, sdkAvailable);
         safetyClose = current;
         return "READY";
@@ -161,6 +190,15 @@ final class DailyAlarmObservation {
         pending.ending = true;
         if (current == pending) current = null;
         return close;
+    }
+
+    synchronized Owner owner() { return safetyClose == null ? null : safetyClose.owner; }
+
+    /** Drain an expired owner before admitting another request, including after a wall clock jump. */
+    synchronized Owner takeExpired(long wall, long elapsed) {
+        if (active(wall, elapsed) || safetyClose == null) return null;
+        Owner old = safetyClose.owner;
+        return end(old.source(), old.run(), old.reminder(), wall, elapsed) ? old : null;
     }
 
     private static boolean validOpenIdentifier(String run, int reminder, String identifier) {
@@ -246,6 +284,7 @@ final class DailyAlarmObservation {
         String closeKind = current.close.observe(received, device, frame);
         if (closeKind != null) {
             current.closed = true;
+            if (safetyClose == current) safetyClose = null;
             current.end = Math.min(current.end, elapsed + CLOSE_WAIT);
             return new Evidence(current.source, current.run, current.reminder, closeKind, wall, elapsed);
         }

@@ -25,6 +25,8 @@ public record SyncHistory(String source, Map<Integer,Long> bounds) {
             long earliest=bounds.getOrDefault(bit,0L);
             if((mask&(1<<bit))==0||earliest==0||earliest>=now)continue;
             LocalDate first=Instant.ofEpochMilli(earliest).atZone(zone).toLocalDate();
+            // A watch can report a different civil date than the phone after travel.
+            if (bit == SyncRecord.SLEEP) first = first.minusDays(2);
             boolean sparse=bit==SyncRecord.WRIST||bit==HealthSyncConfig.WORKOUT_BIT||bit==HealthSyncConfig.SCALE_BIT||bit==HealthSyncConfig.ECG_BIT;
             int recent=bit==SyncRecord.WRIST?365:sparse?90:7;
             LocalDate end=today.minusDays(recent);int count=0;
@@ -36,7 +38,9 @@ public record SyncHistory(String source, Map<Integer,Long> bounds) {
                 // Sleep's native day is previous 20:00 to current 20:00.
                 long from=bit==SyncRecord.SLEEP?SleepTimeline.dayStart(start,zone):start.atStartOfDay(zone).toInstant().toEpochMilli();
                 long until=bit==SyncRecord.SLEEP?SleepTimeline.dayStart(end,zone):end.atStartOfDay(zone).toInstant().toEpochMilli();
-                var w=new SyncWindowPlan.Window(domain,from,until,"history:"+domain+":"+start+":"+end);
+                String key = bit == SyncRecord.SLEEP ? "history:sleep-start-v2:" + start
+                        : "history:"+domain+":"+start+":"+end;
+                var w=new SyncWindowPlan.Window(domain,from,until,key);
                 if(!verified.test(w)){candidates.add(w);count++;}
                 end=start;
             }

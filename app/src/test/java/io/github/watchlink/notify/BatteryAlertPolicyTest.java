@@ -28,6 +28,49 @@ public class BatteryAlertPolicyTest {
     }
 
     @Test
+    public void explicitLimitPreventsAnEarlyGenericCapAndKeepsTheRealAlertArmed() {
+        var policy = new BatteryAlertPolicy();
+        assertNull(policy.onPhoneSample(phoneSample(83, 1, BatteryAlertPolicy.STATUS_CHARGING,
+                false, false, false, true, 95, false, false, 1_000), true, false, 20));
+        for (long time : new long[]{2_000, 22_000}) {
+            assertNull(policy.onPhoneSample(phoneSample(84, 1, BatteryAlertPolicy.STATUS_NOT_CHARGING,
+                    false, false, false, true, 95, false, false, time), true, false, 20));
+            assertEquals(-1L, policy.pendingSustainCheckDelayMs(time));
+        }
+        assertNull(policy.onPhoneSample(phoneSample(94, 1, BatteryAlertPolicy.STATUS_CHARGING,
+                false, false, false, true, 95, false, false, 23_000), true, false, 20));
+        assertEquals(BatteryAlertPolicy.PhoneFullKind.COLOROS_CHARGE_LIMIT, policy.onPhoneSample(
+                phoneSample(95, 1, BatteryAlertPolicy.STATUS_FULL,
+                        false, false, false, true, 95, false, false, 24_000), true, false, 20).fullKind());
+    }
+
+    @Test
+    public void switchingWatchesSeedsFreshChargeAndLowBaselinesWithoutResettingThePhone() {
+        var p = new BatteryAlertPolicy();
+        assertNull(p.onPhoneSample(phoneSample(21, 0, BatteryAlertPolicy.STATUS_DISCHARGING,
+                false, false, false, false, -1, false, false, 100), false, true, 20));
+        assertNull(p.onWatchSample("A", true, 75, true, 1000, true, true, 20, 80));
+        assertNull(p.onWatchSample("B", true, 93, true, 2000, true, true, 20, 80));
+        assertNull(p.onWatchSample("C", true, 15, false, 3000, true, true, 20, 80));
+        assertNotNull(p.onPhoneSample(phoneSample(20, 0, BatteryAlertPolicy.STATUS_DISCHARGING,
+                false, false, false, false, -1, false, false, 4000), false, true, 20));
+    }
+
+    @Test
+    public void watchIdentityScopesNativeDedupAndPreservesSessionsOverDisconnect() {
+        var p = new BatteryAlertPolicy();
+        assertNull(p.onWatchSample("A", true, 99, true, 1000, true, false, 20, 100));
+        p.markNativeWatchFullNotified("A", 1500);
+        assertNull(p.onWatchSample("B", true, 99, true, 2000, true, false, 20, 100));
+        p.markNativeWatchFullNotified("A", 2500);
+        assertNull(p.onWatchSample("", false, -1, false, 2600, true, false, 20, 100));
+        assertNotNull(p.onWatchSample("B", true, 100, true, 3000, true, false, 20, 100));
+        assertNull(p.onWatchSample("B", true, 98, true, 4000, true, false, 20, 100));
+        p.markNativeWatchFullNotified("B", 4500);
+        assertNull(p.onWatchSample("B", true, 100, true, 5000, true, false, 20, 100));
+    }
+
+    @Test
     public void coldStartAtFullOrLowDoesNotSpam() {
         BatteryAlertPolicy policy = new BatteryAlertPolicy();
         assertNull(policy.onPhoneSample(

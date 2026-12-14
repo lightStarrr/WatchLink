@@ -13,6 +13,7 @@ import io.github.watchlink.alarm.probe.ProbeLog;
 import io.github.watchlink.notify.DisconnectNotificationQueue;
 import io.github.watchlink.notify.DisconnectNotificationQueue.Submission;
 import io.github.watchlink.notify.NotificationBurstThrottlePolicy;
+import io.github.watchlink.notify.NotificationBurstThrottlePolicy.Plan;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -45,6 +46,7 @@ final class HealthDisconnectNotificationBridge {
     private static final String ACTION_NOTIFICATION_DELETE = "com.huawei.bone.ACTION_NOTIFICATION_DELETE";
     private static final String ACTION_CONNECTION_CHANGED = "com.huawei.bone.action.CONNECTION_STATE_CHANGED";
     private static final String EXTRA_WATCHLINK_REPLAY = "watchlink_disconnect_replay";
+    private static final String EXTRA_ONLINE_REPLACEMENT = "watchlink_online_replacement";
     private static final String EXTRA_REMINDER_STATUS = "data_extra_reminder_status";
     private static final int CONNECT_STATE_CONNECTED = 2;
     private static final int CONNECT_STATE_DISCONNECTED = 3;
@@ -60,7 +62,8 @@ final class HealthDisconnectNotificationBridge {
     private final DisconnectNotificationQueue<Bundle> queue =
             new DisconnectNotificationQueue<>(HealthDisconnectNotificationBridge::postTime);
     private final NotificationBurstThrottlePolicy burstThrottle = new NotificationBurstThrottlePolicy();
-    private final ThreadLocal<Bundle> inflightBundle = new ThreadLocal<>();
+    private record PendingSend(Bundle stageOnFailure, Plan burst) {}
+    private final ThreadLocal<PendingSend> pendingSend = new ThreadLocal<>();
 
     // Native send runs inside the same onReceive call for ordinary notification replay.
     private final ThreadLocal<DispatchAttempt> dispatchAttempt = new ThreadLocal<>();
@@ -168,6 +171,7 @@ final class HealthDisconnectNotificationBridge {
     void onSettingsFallbackChanged(boolean enabled) {
         if (!enabled) clearStagedLocked();
         else if (installed) refreshInitialStateLocked();
+        if (installed) HealthNotificationRemovalBridge.publishStagingSetting(app, settings);
     }
 
     void onBurstThrottleFallbackChanged(boolean enabled) {
@@ -251,17 +255,18 @@ final class HealthDisconnectNotificationBridge {
         return false;
     }
 
-    /** Continue the original native method on the worker without counting burst policy twice. */
+    /** An asynchronously resumed native message hasn't reached the submission hook yet. */
     void resumeNativeNotification(Bundle extras, Runnable resume) {
         boolean stage = installed && settings.isNotifyDisconnectStageEnabled() && isEligibleBundle(extras);
         if (stage && (!watchConnected || !bluetoothEnabled) && stageBundle(extras)) return;
         // The native command race guard must still see its source Bundle on this worker thread.
-        Bundle previous = inflightBundle.get();
-        if (stage) inflightBundle.set(extras);
+        PendingSend previous = pendingSend.get();
+        Plan plan = installed && isWatchConnected() ? applyBurst(extras) : Plan.SKIP;
+        pendingSend.set(new PendingSend(stage ? extras : null, plan));
         try { resume.run(); }
         finally {
-            if (previous == null) inflightBundle.remove();
-            else inflightBundle.set(previous);
+            if (previous == null) pendingSend.remove();
+            else pendingSend.set(previous);
         }
     }
 
@@ -371,18 +376,18 @@ final class HealthDisconnectNotificationBridge {
                 if (eligibleForStage && (!watchConnected || !bluetoothEnabled) && stageBundle(extras)) {
                     return null;
                 }
-                if (watchConnected && bluetoothEnabled) {
-                    maybeApplyBurstThrottle(intent, extras);
-                }
-                if (!eligibleForStage) {
-                    return chain.proceed();
-                }
-                if (replacePendingOnline(extras)) return null;
-                inflightBundle.set(extras);
+                // Replacing a queued revision doesn't deliver it. Decide its cooldown at replay.
+                if (eligibleForStage && replacePendingOnline(extras)) return null;
+                Plan plan = isWatchConnected() ? applyBurst(extras) : Plan.SKIP;
+                if (plan.silence()) intent.putExtras(extras);
+                if (!eligibleForStage && plan == Plan.SKIP && pendingSend.get() == null) return chain.proceed();
+                PendingSend previous = pendingSend.get();
+                pendingSend.set(new PendingSend(eligibleForStage ? extras : null, plan));
                 try {
                     return chain.proceed();
                 } finally {
-                    inflightBundle.remove();
+                    if (previous == null) pendingSend.remove();
+                    else pendingSend.set(previous);
                 }
             });
             return true;
@@ -417,10 +422,16 @@ final class HealthDisconnectNotificationBridge {
                                 return;
                             }
                         }
+                        PendingSend pending = pendingSend.get();
+                        if (pending == null) return;
+                        if (Boolean.TRUE.equals(result)) {
+                            burstThrottle.submitted(pending.burst(), SystemClock.elapsedRealtime());
+                            return;
+                        }
                         if (!settings.isNotifyDisconnectStageEnabled() || !Boolean.FALSE.equals(result)) return;
-                        Bundle inflight = inflightBundle.get();
+                        Bundle inflight = pending.stageOnFailure();
                         if (inflight != null && removalAllows(inflight)) {
-                            inflightBundle.remove();
+                            pendingSend.remove();
                             updateWatchConnected(false);
                             stageBundle(inflight);
                         }
@@ -552,14 +563,23 @@ final class HealthDisconnectNotificationBridge {
         return intent.getStringExtra("notification_key");
     }
 
-    private void maybeApplyBurstThrottle(Intent intent, Bundle extras) {
-        if (!settings.isNotifyBurstThrottleEnabled()) return;
+    private Plan applyBurst(Bundle extras) {
+        Plan plan = planBurst(extras);
+        if (plan.silence()) {
+            extras.putInt(EXTRA_REMINDER_STATUS, 0);
+            extras.putBoolean(HealthSleepDndBridge.EXTRA_WATCHLINK_FORCE_SILENT_BURST, true);
+        }
+        return plan;
+    }
+
+    private Plan planBurst(Bundle extras) {
+        if (!settings.isNotifyBurstThrottleEnabled()) return Plan.SKIP;
         try {
             String switchChangeType = extras.getString("notificationSwitchChangeType");
             String livePushType = extras.getString("LIVE_NOTIFICATION_PUSH_TYPE");
             if ((switchChangeType != null && !switchChangeType.isEmpty())
                     || (livePushType != null && !livePushType.isEmpty())) {
-                return;
+                return Plan.SKIP;
             }
             String pkg = extras.getString("packagename");
             if (pkg == null || pkg.isEmpty()) pkg = extras.getString("data_package_name");
@@ -571,7 +591,7 @@ final class HealthDisconnectNotificationBridge {
                     || extras.getBoolean(HealthSleepDndBridge.EXTRA_WATCHLINK_FORCE_SILENT_STAGED, false)
                     || extras.getInt(EXTRA_REMINDER_STATUS, 15) == 0
                     || (sleepDndBridge != null && sleepDndBridge.wouldBeSilentByMode(extras));
-            boolean shouldSilence = burstThrottle.shouldSilenceAndRecord(
+            return burstThrottle.plan(
                     true,
                     settings.notifyBurstThrottleSec(),
                     pkg,
@@ -582,12 +602,7 @@ final class HealthDisconnectNotificationBridge {
                     isBatteryAlert,
                     alreadySilent,
                     SystemClock.elapsedRealtime());
-            if (shouldSilence) {
-                extras.putInt(EXTRA_REMINDER_STATUS, 0);
-                extras.putBoolean(HealthSleepDndBridge.EXTRA_WATCHLINK_FORCE_SILENT_BURST, true);
-                intent.putExtras(extras);
-            }
-        } catch (RuntimeException ignored) {}
+        } catch (RuntimeException ignored) { return Plan.SKIP; }
     }
 
     static long postTime(Bundle extras) {
@@ -618,6 +633,7 @@ final class HealthDisconnectNotificationBridge {
         long now = SystemClock.elapsedRealtime();
         if (!installed || !queue.hasPendingDelivery(now)) return false;
         Bundle copy = new Bundle(extras);
+        copy.putBoolean(EXTRA_ONLINE_REPLACEMENT, true);
         if (!queue.replacePending(stagingKey(copy), copy, now, originallySilent(copy))) return false;
         DispatchAttempt attempt = dispatchAttempt.get();
         if (attempt != null) attempt.accepted = true;
@@ -696,7 +712,8 @@ final class HealthDisconnectNotificationBridge {
         if (receiver == null || onReceive == null) return;
 
         List<DisconnectNotificationQueue.DeliveryItem<Bundle>> items =
-                queue.snapshotForDelivery(SystemClock.elapsedRealtime());
+                queue.snapshotForDelivery(SystemClock.elapsedRealtime(), item ->
+                        item.getBoolean(EXTRA_ONLINE_REPLACEMENT, false) && planBurst(item).silence());
         if (items.isEmpty()) return;
         deliverNextLocked(receiver, onReceive, items, 0, 0, true);
     }
@@ -732,6 +749,10 @@ final class HealthDisconnectNotificationBridge {
             var result = queue.submitIfCurrent(item, SystemClock.elapsedRealtime(), () -> {
                 if (!confirmConnectedTarget()) return Submission.FAILED;
                 if (!removalAllows(copy)) return Submission.GONE;
+                // Truly offline replays remain exempt. The final online replacement still
+                // respects a live cooldown from another notification that actually went out.
+                Plan burst = copy.getBoolean(EXTRA_ONLINE_REPLACEMENT, false) ? applyBurst(copy) : Plan.SKIP;
+                copy.remove(EXTRA_ONLINE_REPLACEMENT);
                 // Route WeChat on this worker before re-entering the native hook. A forced quiet
                 // replay must not enqueue a second asynchronous send with a fresh 60 s lifetime.
                 java.util.function.Predicate<Bundle> guard = wechatReplayGuard;
@@ -750,7 +771,10 @@ final class HealthDisconnectNotificationBridge {
                 if (!queue.isCurrent(item, SystemClock.elapsedRealtime()) || !removalAllows(copy)) return Submission.GONE;
                 Intent replay = new Intent(ACTION_NOTIFICATION_PUSH).putExtras(copy);
                 replay.putExtra(EXTRA_WATCHLINK_REPLAY, true);
-                return replayNotification(receiver, onReceive, replay);
+                Submission submitted = replayNotification(receiver, onReceive, replay);
+                if (submitted == Submission.ACCEPTED && !originallySilent(copy))
+                    burstThrottle.submitted(burst, SystemClock.elapsedRealtime());
+                return submitted;
             });
             if (result == Submission.ACCEPTED) deliveredCount++;
             retry = result == Submission.FAILED && allowRetry && isWatchConnected();

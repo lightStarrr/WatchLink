@@ -138,34 +138,7 @@ public final class HuaweiHealthReader {
             }
         }
         if ((mask & (1 << SyncRecord.SLEEP)) != 0) {
-            try (Cursor c = db.query("SELECT start_time,end_time,type_id,timezone FROM sample_session_core WHERE"
-                    + scoped + " AND type_id IN (22101,22102,22103,22104,22105) AND sync_status!=2 AND start_time>=? AND end_time<=?"
-                    + " ORDER BY modified_time LIMIT 30001", Long.toString(Math.max(1,from-2L*86400000)), Long.toString(until))) {
-                while (c.moveToNext()) {
-                    int stage = SleepStages.fromHuawei(c.getInt(2));
-                    add(rows, new SyncRecord(SyncRecord.SLEEP, c.getLong(0), c.getLong(1), stage, 0, 0, 0, zone(c.getString(3))));
-                }
-            }
-            try (Cursor c = db.query("SELECT start_time,end_time,meta_data,timeZone FROM sample_sequence WHERE" + scoped
-                    + " AND type_id=700013 AND sync_status!=2 AND end_time>? AND end_time<=? ORDER BY modified_time",
-                    Long.toString(from), Long.toString(until))) {
-                while (c.moveToNext()) {
-                    add(rows, new SyncRecord(SyncRecord.SLEEP_WINDOW, c.getLong(0), c.getLong(1), 0, 0, 0, 0, zone(c.getString(3))));
-                    if (c.isNull(2)) continue;
-                    JSONObject report=new JSONObject(c.getString(2));
-                    for(int kind:new int[]{SyncRecord.SLEEP_HEART,SyncRecord.SLEEP_OXYGEN,SyncRecord.SLEEP_HRV}) {
-                        String key=kind==SyncRecord.SLEEP_HEART?"avgHeartrate":kind==SyncRecord.SLEEP_OXYGEN?"avgOxygenSaturation":"avgHrv";
-                        double avg=report.optDouble(key,Double.NaN);int max=kind==SyncRecord.SLEEP_HEART?250:kind==SyncRecord.SLEEP_OXYGEN?100:200;
-                        if(Double.isFinite(avg)&&avg>0&&avg<=max)sleepReports.add(new SyncRecord(kind,c.getLong(0),c.getLong(1),Math.round(avg),0,0,0,zone(c.getString(3))));
-                    }
-                    double breath = report.optDouble("avgBreathrate", Double.NaN);
-                    if (Double.isFinite(breath) && breath >= 6 && breath <= 50)
-                        add(rows, new SyncRecord(SyncRecord.BREATH, c.getLong(0), c.getLong(1), Math.round(breath*10), 0, 0, 0, zone(c.getString(3))));
-                }
-            }
-        }
-        if((mask&(1<<SyncRecord.SLEEP))!=0) {
-            retainSleepStages(rows, from);
+            readSleep(rows, sleepReports, scoped, new SleepSourceWindow(from, until, now, ZoneId.systemDefault()));
             var nights=SleepTimeline.normalize(rows);List<SyncRecord> vitals=new ArrayList<>();
             Class<?> dictionary=Class.forName("com.huawei.hihealth.dictionary.utils.DicDataTypeUtil$DataType",false,loader);
             int hrv=((Number)HostDatabase.call(dictionary.getField("HEART_RATE_VARIABILITY_RMSSD").get(null),"value")).intValue();
@@ -192,15 +165,45 @@ public final class HuaweiHealthReader {
         long end=until,start=from;for(var r:workouts)end=Math.max(end,r.end());for(var r:ecgRows)end=Math.max(end,r.end());for(var r:unique.values()){end=Math.max(end,r.end());start=Math.min(start,r.start());}
         return new SyncBatch(hash(account+"\n"+mac.toUpperCase(Locale.ROOT)), start, end, new ArrayList<>(unique.values()),workouts,scaleRows,ecgRows);
     }
-    /** Retain lookback stages only when they belong to a report in this window. Independent
-     * unclassified naps belong to the window containing their end, even alongside a report. */
-    static void retainSleepStages(List<SyncRecord> rows, long from) {
-        List<SyncRecord> reports = rows.stream().filter(r -> r.kind() == SyncRecord.SLEEP_WINDOW).toList();
-        rows.removeIf(stage -> {
-            if (stage.kind() != SyncRecord.SLEEP) return false;
-            if (stage.end() > from && (reports.isEmpty() || stage.value() == 6)) return false;
-            return reports.stream().noneMatch(report -> stage.start() < report.end() && stage.end() > report.start());
-        });
+    private void readSleep(List<SyncRecord> rows, List<SyncRecord> sleepReports,
+                           String scoped, SleepSourceWindow window) throws Exception {
+        String left = Long.toString(window.readFrom), right = Long.toString(window.readUntil);
+        try (Cursor c = db.query("SELECT start_time,end_time,type_id,timezone,modified_time FROM sample_session_core WHERE"
+                + scoped + " AND type_id IN (22101,22102,22103,22104,22105) AND sync_status!=2"
+                + " AND start_time>=? AND end_time<=? LIMIT 30001", left, right)) {
+            if (c.getCount() > SyncBatch.MAX_RECORDS) throw new IllegalStateException("SOURCE_WINDOW_TOO_LARGE");
+            while (c.moveToNext()) {
+                window.add(new SyncRecord(SyncRecord.SLEEP, c.getLong(0), c.getLong(1),
+                        SleepStages.fromHuawei(c.getInt(2)), 0, 0, 0, zone(c.getString(3))), c.getLong(4), null);
+            }
+        }
+        try (Cursor c = db.query("SELECT start_time,end_time,meta_data,timeZone,modified_time FROM sample_sequence WHERE"
+                + scoped + " AND type_id=700013 AND sync_status!=2 AND start_time>=? AND end_time<=? LIMIT 30001",
+                left, right)) {
+            if (c.getCount() > SyncBatch.MAX_RECORDS) throw new IllegalStateException("SOURCE_WINDOW_TOO_LARGE");
+            while (c.moveToNext()) {
+                window.add(new SyncRecord(SyncRecord.SLEEP_WINDOW, c.getLong(0), c.getLong(1),
+                        0, 0, 0, 0, zone(c.getString(3))), c.getLong(4), c.getString(2));
+            }
+        }
+        // Resolve report revisions before reading their averages or normalizing stages.
+        for (var row : window.records()) {
+            add(rows, row);
+            if (row.kind() != SyncRecord.SLEEP_WINDOW || window.metadata(row) == null) continue;
+            JSONObject report = new JSONObject(window.metadata(row));
+            for (int kind : new int[]{SyncRecord.SLEEP_HEART, SyncRecord.SLEEP_OXYGEN, SyncRecord.SLEEP_HRV}) {
+                String key = kind == SyncRecord.SLEEP_HEART ? "avgHeartrate"
+                        : kind == SyncRecord.SLEEP_OXYGEN ? "avgOxygenSaturation" : "avgHrv";
+                int max = kind == SyncRecord.SLEEP_HEART ? 250 : kind == SyncRecord.SLEEP_OXYGEN ? 100 : 200;
+                double avg = report.optDouble(key, Double.NaN);
+                if (Double.isFinite(avg) && avg > 0 && avg <= max)
+                    sleepReports.add(new SyncRecord(kind, row.start(), row.end(), Math.round(avg), 0, 0, 0, row.zone()));
+            }
+            double breath = report.optDouble("avgBreathrate", Double.NaN);
+            if (Double.isFinite(breath) && breath >= 6 && breath <= 50)
+                add(rows, new SyncRecord(SyncRecord.BREATH, row.start(), row.end(), Math.round(breath * 10),
+                        0, 0, 0, row.zone()));
+        }
     }
 
     private Identity identity(String account,String mac)throws Exception {

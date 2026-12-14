@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 final class HealthNotificationRemovalBridge implements AutoCloseable {
     private static final String HEALTH = "com.huawei.health";
     private static final String EVENT = BuildConfig.APPLICATION_ID + ".NOTIFICATION_REMOVAL_EVENT";
+    private static final String STAGING_REQUEST = BuildConfig.APPLICATION_ID + ".NOTIFICATION_STAGING_REQUEST";
+    static final String STAGING_SETTING = BuildConfig.APPLICATION_ID + ".NOTIFICATION_STAGING_SETTING";
     private static final long FRESH_MS = 15_000;
     private final Context app;
     private final HostSettings settings;
@@ -228,11 +230,28 @@ final class HealthNotificationRemovalBridge implements AutoCloseable {
         }
     }
 
+    // The two Health processes use different fallback stores. Either may start or reload first.
+    static void requestStagingSetting(Context app) {
+        try { DailyAlarmWire.send(app, DailyAlarmWire.route(STAGING_REQUEST, HEALTH)); }
+        catch (RuntimeException err) { ProbeLog.failure("HEALTH_NOTIFY_STAGE_SYNC_FAILED", err); }
+    }
+
+    static void publishStagingSetting(Context app, HostSettings settings) {
+        try {
+            DailyAlarmWire.send(app, DailyAlarmWire.route(STAGING_SETTING, HEALTH)
+                    .putExtra("enabled", settings.isNotifyDisconnectStageEnabled()));
+        } catch (RuntimeException err) { ProbeLog.failure("HEALTH_NOTIFY_STAGE_SYNC_FAILED", err); }
+    }
+
     private void registerSourceReceiver() {
         BroadcastReceiver listener = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
-                if (intent == null || !EVENT.equals(intent.getAction())
-                        || getSentFromUid() != Process.myUid() || !HEALTH.equals(getSentFromPackage())
+                if (intent == null || getSentFromUid() != Process.myUid() || !HEALTH.equals(getSentFromPackage())) return;
+                if (STAGING_REQUEST.equals(intent.getAction())) {
+                    execute(() -> { if (receiver != null) publishStagingSetting(app, settings); });
+                    return;
+                }
+                if (!EVENT.equals(intent.getAction())
                         || !observeSource(intent.getBooleanExtra("removed", false))) return;
                 long elapsed = intent.getLongExtra("elapsed", -1);
                 if (elapsed < 0 || now() < elapsed || now() - elapsed >= FRESH_MS) return;
@@ -240,9 +259,12 @@ final class HealthNotificationRemovalBridge implements AutoCloseable {
                 execute(() -> source(copy));
             }
         };
-        app.registerReceiver(listener, new IntentFilter(EVENT), Context.RECEIVER_NOT_EXPORTED);
+        IntentFilter filter = new IntentFilter(EVENT);
+        filter.addAction(STAGING_REQUEST);
+        app.registerReceiver(listener, filter, Context.RECEIVER_NOT_EXPORTED);
         receiver = listener;
         transport.setRemovalGuard(this::allowBundle);
+        execute(() -> { if (receiver != null) publishStagingSetting(app, settings); });
     }
 
     private boolean enabled() { return installed && settings.isNotifyRemovalSyncEnabled(); }
@@ -477,8 +499,7 @@ final class HealthNotificationRemovalBridge implements AutoCloseable {
             this.app = app; this.settings = settings; this.worker = worker;
         }
         private boolean observeSource(boolean removed) {
-            return !closed && (settings.isNotifyRemovalSyncEnabled()
-                    || (removed && settings.isNotifyDisconnectStageEnabled()));
+            return !closed && settings.shouldCaptureNotificationEvent(removed);
         }
         void accept(StatusBarNotification sbn, boolean removed) {
             if (!observeSource(removed) || sbn == null

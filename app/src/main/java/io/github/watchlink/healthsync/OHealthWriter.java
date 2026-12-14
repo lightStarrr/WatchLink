@@ -82,7 +82,7 @@ public final class OHealthWriter {
         List<SleepTimeline.Night> nights=new ArrayList<>();
         isolated("活动",()->{activityMinutes(records,batch.from(),batch.until());writeKind(records,SyncRecord.ACTIVITY);verifyActivity(records,batch.from(),batch.until());});
         for(int kind:new int[]{SyncRecord.HEART,SyncRecord.OXYGEN,SyncRecord.STRESS})isolated(kind==SyncRecord.HEART?"心率":kind==SyncRecord.OXYGEN?"血氧":"压力",()->{if(kind==SyncRecord.HEART&&records.stream().anyMatch(r->r.kind()==SyncRecord.HEART))retireLegacyRestingHeartRate(batch.from(),batch.until());writeKind(records,kind);});
-        isolated("睡眠",()->{nights.addAll(SleepTimeline.normalize(records));if(!nights.isEmpty())sleep(nights,batch.from(),batch.until());sleepVitals(records,nights);});
+        isolated("睡眠",()->{nights.addAll(SleepTimeline.normalize(records));if(!nights.isEmpty())sleep(nights);sleepVitals(records,nights);});
         isolated("HRV",()->{
             var imported = HrvImport.write(records, this::hrvOwnedByOtherDevice, this::writeHrvSamples);
             skipped += imported.skipped();
@@ -94,11 +94,12 @@ public final class OHealthWriter {
             ProbeLog.info("HEALTH_SYNC_BODY_TEMPERATURE_VERIFIED");
         });
         if(!singleHeart) {
-            for(var r:batch.workouts())isolated("运动",()->workout(r));
+            for(var r:batch.workouts())isolated("运动",()->
+                    cloudWindow.withWorkout(r, () -> checkWorkoutOwner(r), () -> workout(r)));
             for(var r:batch.scales())isolated("体重秤",()->scale(r));
             for(var r:batch.ecgs())isolated("ECG",()->ecg(r));
         }
-        if(CloudPolicyRuntime.ready())inRoomTransaction(()->CloudPolicy.settle(db,account));
+        if(inserted > 0 && CloudPolicyRuntime.ready())inRoomTransaction(()->CloudPolicy.settle(db,account));
         guard();
         ProbeLog.info("HEALTH_SYNC_WRITE_RESULT changed="+inserted+" unchanged="+unchanged+" skipped="+skipped+" failures="+failures);
         return (failures==0?"同步完成":"部分完成")+"：更新 "+inserted+" 条，已一致 "+unchanged+" 条，跳过 "+skipped+" 项\n"+String.join("\n",outcomes);
@@ -411,8 +412,7 @@ public final class OHealthWriter {
     private void hrvDays(List<SyncRecord> records,List<SleepTimeline.Night> nights)throws Exception {
         Map<Integer,long[]> expected=new TreeMap<>();
         for(var d:HrvStats.summarize(records,ZoneId.systemDefault()))expected.put(d.date(),new long[]{d.average(),d.minimum(),d.maximum(),-1,-1,-1});
-        Map<Integer,SleepTimeline.Night> main=new TreeMap<>();for(var n:nights)main.merge(n.dateKey(),n,(a,b)->a.sleepMinutes()>=b.sleepMinutes()?a:b);
-        for(var n:main.values())for(var r:records)if(r.kind()==SyncRecord.SLEEP_HRV&&r.end()==n.end()) {
+        for(var n:SleepTimeline.mainByDay(nights).values())for(var r:records)if(r.kind()==SyncRecord.SLEEP_HRV&&r.end()==n.end()) {
             long[] v=expected.computeIfAbsent(n.dateKey(),k->new long[]{-1,-1,-1,-1,-1,-1});v[3]=r.value();v[4]=r.distance();v[5]=r.calories();
         }
         String[] fields={"setAvgHrv","setMinHrv","setMaxHrv","setAvgSleepHrv","setMinSleepHrv","setMaxSleepHrv"};
@@ -447,13 +447,16 @@ public final class OHealthWriter {
         }
     }
 
-    private void workout(WorkoutRecord r) throws Exception {
-        guard(); int mode=WorkoutRecord.mode(r.sourceType());
+    private void checkWorkoutOwner(WorkoutRecord r) throws Exception {
+        guard();
         // The native merge may hide overlapping records from other devices. Do not enter that path.
         try(Cursor c=db.query("SELECT 1 FROM DBOneTimeSport WHERE ssoid=? AND device_unique_id<>? AND display=1"
                 +" AND start_time<? AND end_time>? LIMIT 1",account,device,Long.toString(r.end()+300000),Long.toString(r.start()-300000))) {
             if(c.moveToFirst())throw new IllegalStateException("WORKOUT_OVERLAPS_OTHER_DEVICE");
         }
+    }
+    private void workout(WorkoutRecord r) throws Exception {
+        int mode=WorkoutRecord.mode(r.sourceType());
         org.json.JSONObject metadata=new org.json.JSONObject();
         metadata.put("sportMode",mode); metadata.put("sportName",WorkoutRecord.label(r.sourceType()));
         metadata.put("totalTime",r.duration()); metadata.put("totalCalories",r.calories()); metadata.put("totalDistance",r.distance());
@@ -486,7 +489,14 @@ public final class OHealthWriter {
         set(row,"setTimezone",offset(r.start(),r.zone()));
         set(row,"setClientDataId",HuaweiHealthReader.hash(device+":"+r.sourceType()+":"+r.start()).substring(0,32));
         set(row,"setMetaData",metadata.toString());
-        String payload=(!r.track().points().isEmpty()||!r.detail().isEmpty())?workoutFiles().write(r,(String)HostDatabase.call(row,"getClientDataId")):null;
+        final String payload;
+        if (!r.track().points().isEmpty() || !r.detail().isEmpty()) {
+            var files = workoutFiles();
+            String id = (String)HostDatabase.call(row,"getClientDataId");
+            // Aligned detail may overwrite an existing native file before Room insert.
+            if (r.detail().aligned()) checkWritePolicy(null);
+            payload = files.write(r, id);
+        } else payload = null;
         if(payload!=null)set(row,"setData",payload);
         insert(1004,List.of(row));
         if(!workoutMatches(r,metadata)){
@@ -571,8 +581,7 @@ public final class OHealthWriter {
             return same;
         }
     }
-    private void sleep(List<SleepTimeline.Night> nights,long from,long until) throws Exception {
-        reconcileSleepMinutes(nights,from,until);
+    private void sleep(List<SleepTimeline.Night> nights) throws Exception {
         Map<Integer,List<SleepTimeline.Night>> days = new TreeMap<>();
         for (var night : nights) days.computeIfAbsent(night.dateKey(), ignored -> new ArrayList<>()).add(night);
         for (var entry : days.entrySet()) isolated("睡眠日",()->{
@@ -583,6 +592,7 @@ public final class OHealthWriter {
                     while (c.moveToNext()) if (!device.equals(c.getString(0))) throw new IllegalStateException("SLEEP_DAY_OWNED_BY_OTHER_DEVICE");
                 }
             }
+            reconcileSleepMinutes(sessions);
             List<Object> pending = new ArrayList<>();
             for (var night : sessions) for (SyncRecord stage : night.stages()) {
                 if (stage.value() == 6) continue; // Native chart has no honest staged equivalent for unstaged sleep.
@@ -607,14 +617,21 @@ public final class OHealthWriter {
             writeSleepDay(date,sessions);
         });
     }
-    private void reconcileSleepMinutes(List<SleepTimeline.Night> nights,long from,long until) throws Exception {
+    private void reconcileSleepMinutes(List<SleepTimeline.Night> nights) throws Exception {
+        // A report can span the next day's boundary. Its tail does not belong to a
+        // later window, even though the timestamps fall inside that window's bounds.
+        long from = nights.get(0).start(), until = nights.get(nights.size() - 1).end();
         Set<Long> expected=new HashSet<>();
         for(var n:nights) for(var r:n.stages()) if(r.value()!=6) for(long t=r.start();t<r.end();t+=60000)expected.add(t);
         int[] retired = {0};
         inRoomTransaction(()-> {
             List<Long> stale=new ArrayList<>();
             try(Cursor c=db.query("SELECT start_time FROM DBSleepTable WHERE ssoid=? AND device_unique_id=? AND sleep_type=0 AND display=1 AND start_time>=? AND start_time<?",account,device,Long.toString(from),Long.toString(until))) {
-                while(c.moveToNext())if(!expected.contains(c.getLong(0)))stale.add(c.getLong(0));
+                while (c.moveToNext()) {
+                    long start = c.getLong(0);
+                    if (!expected.contains(start) && nights.stream().anyMatch(n -> n.start() <= start && start < n.end()))
+                        stale.add(start);
+                }
             }
             for(long start:stale)if(db.update("DBSleepTable",Map.of("display",0,"sync_status",0,"updated",1),"ssoid=? AND device_unique_id=? AND sleep_type=0 AND start_time=? AND display=1",account,device,start)!=1)throw new IllegalStateException("SLEEP_RECONCILE_FAILED");
             retired[0] = stale.size();
@@ -631,7 +648,7 @@ public final class OHealthWriter {
         String fingerprint=HuaweiHealthReader.hash(plan.toString()),key=HuaweiHealthReader.hash(account+device)+":"+date;
         boolean planSame=fingerprint.equals(progress.getString(key,""));
         long total=0,deep=0,light=0,rem=0,awake=0; int wakes=0;
-        var main = sessions.stream().filter(n -> n.unstagedMs()==0).max(Comparator.comparingLong(SleepTimeline.Night::sleepMinutes)).orElse(null);
+        var main = SleepTimeline.mainByDay(sessions).get(date);
         long first=sessions.get(0).start(), last=sessions.get(sessions.size()-1).end(); String zone=sessions.get(0).zone();
         List<Object> fragments = new ArrayList<>(); Object mainModel=null;
         for (var night : sessions) {
@@ -807,8 +824,7 @@ public final class OHealthWriter {
             insert(1049,List.of(index));if(!sleepIndexMatches(entry.getKey(),expected))throw new IllegalStateException("SLEEP_VITALS_READBACK_MISMATCH");inserted++;
         }
         // OPPO's day UI displays the main sleep session. Keep naps out of its nightly trend.
-        Map<Integer,SleepTimeline.Night> mainNights=new TreeMap<>();
-        for(var night:nights)mainNights.merge(night.dateKey(),night,(a,b)->a.sleepMinutes()>=b.sleepMinutes()?a:b);
+        var mainNights = SleepTimeline.mainByDay(nights);
         for(var night:mainNights.values()) {
             var vital=byEnd.get(night.end());if(vital==null)continue;
             var hr=vital.get(SyncRecord.SLEEP_HEART);

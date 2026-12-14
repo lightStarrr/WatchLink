@@ -293,6 +293,7 @@ final class HealthDaemonLiveBridge {
             try { wechatCapture.install(); }
             catch (RuntimeException err) { ProbeLog.failure("WECHAT_CAPTURE_UNAVAILABLE", err); }
             active = true;
+            HealthNotificationRemovalBridge.requestStagingSetting(app);
             listenerDiscovery.request();
             LiveRefreshWire.ready(app);
             ProbeLog.info("DAEMON_LIVE_READY source=DAEMON");
@@ -353,7 +354,13 @@ final class HealthDaemonLiveBridge {
             @Override public void onReceive(Context context, Intent intent) {
                 if (intent == null) return;
                 String action = intent.getAction();
-                if (HealthLiveWindowBridge.DAEMON_SYNC_ACTION.equals(action)) {
+                if (HealthNotificationRemovalBridge.STAGING_SETTING.equals(action)) {
+                    if (getSentFromUid() != android.os.Process.myUid()
+                            || !TargetProfile.HEALTH.packageName.equals(getSentFromPackage())
+                            || !intent.hasExtra("enabled")) return;
+                    boolean enabled = intent.getBooleanExtra("enabled", false);
+                    hostSettings.mirrorDisconnectStage(enabled);
+                } else if (HealthLiveWindowBridge.DAEMON_SYNC_ACTION.equals(action)) {
                     boolean enabled = intent.getBooleanExtra("enabled", false);
                     boolean gameEnabled = intent.getBooleanExtra("gameFlashbackEnabled", false);
                     watchSupported = intent.getBooleanExtra("watchSupported", true);
@@ -397,6 +404,7 @@ final class HealthDaemonLiveBridge {
             }
         };
         IntentFilter filter = new IntentFilter(HealthLiveWindowBridge.DAEMON_SYNC_ACTION);
+        filter.addAction(HealthNotificationRemovalBridge.STAGING_SETTING);
         filter.addAction(HealthSleepDndBridge.DAEMON_DND_ACTION);
         app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED);
         syncReceiver = r;

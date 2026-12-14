@@ -122,6 +122,72 @@ public class LiveContentRegressionTest {
         assertNull(notice("航班XXCA1234A", "登机口 B12"));
     }
 
+    @Test public void currentGateAndPlateOverrideTemplatesInBothFieldOrders() {
+        for (String guidance : List.of("请前往 8B 检票口", "检票口 8B，请提前准备身份证", "请前往8B号检票口检票")) {
+            var train = notice("example.travel", "高铁G1234次", guidance, "",
+                    "{\"trainNo\":\"G1234\",\"checkPort\":\"2A\"}");
+            assertEquals(guidance, train.capsuleContent());
+            assertFalse(train.toSmartEdgeJson().contains("2A"));
+        }
+        for (String current : List.of("司机已接单，车牌粤B12345", "接驾中，粤B·D12345，白色轿车即将到达")) {
+            var taxi = notice("example.travel", "网约车", current, "", "{\"plateNumber\":\"粤A12345\"}");
+            assertEquals(current, taxi.capsuleContent());
+            assertFalse(taxi.toSmartEdgeJson().contains("粤A12345"));
+        }
+    }
+
+    @Test public void primaryUmsTextSupersedesConflictingCapsulesButKeepsChangeContext() {
+        for (String guidance : List.of("登机口 B08", "请前往 B08 登机口", "登机口由 A12 改为 B08")) {
+            String data = "{\"flightNo\":\"CA1234\",\"fluidTitle\":\"航班 CA1234\",\"fluidContent\":\""
+                    + guidance + "\",\"capsuleContent\":\"登机口 A12\",\"boardingGate\":\"A12\"}";
+            for (var p : List.of(ums("flight", data), PantanalFluidParser.parsePushData(
+                    4, 3, "flight", "", "", data, "example.travel", ""))) {
+                assertEquals(guidance, p.text());
+                assertEquals(guidance, p.capsuleContent());
+            }
+        }
+        assertNull(ums("pickup", "{\"fluidTitle\":\"取餐码 A123\",\"fluidContent\":\"取餐码 B234\"}"));
+        assertNull(ums("movie", "{\"fluidTitle\":\"取票码 A123\",\"fluidContent\":\"取票码 B234\"}"));
+        var ambiguous = PantanalFluidParser.captureDecisionRow(101, "key", "example.shop", "", "pickup",
+                "{\"fluidTitle\":\"取餐码 A123\",\"fluidContent\":\"取餐码 B234\"}", "");
+        assertTrue(ambiguous.excluded());
+        assertEquals("ums:101:key", ambiguous.stableKey());
+        for (String old : List.of("取餐码 A123", "A123")) {
+            var p = ums("pickup", "{\"fluidTitle\":\"咖啡店\",\"fluidContent\":\"取餐码 B234，请前往二楼取餐\","
+                    + "\"capsuleContent\":\"" + old + "\"}");
+            assertFalse(p.toSmartEdgeJson().contains("A123"));
+            assertEquals(p.text(), p.capsuleContent());
+        }
+    }
+
+    @Test public void expandedCurrentDetailsBeatOlderStructuredFieldsAndUnrelatedCapsuleTextSurvives() {
+        var flight = ums("flight", "{\"fluidTitle\":\"航班 CA1234\",\"fluidContent\":\"登机口 B08\","
+                + "\"capsuleTitle\":\"CA1234\",\"capsuleContent\":\"登机口 B08，请注意登机时间\"}");
+        assertEquals("CA1234", flight.capsuleTitle());
+        assertEquals("登机口 B08，请注意登机时间", flight.capsuleContent());
+        var taxi = notice("example.taxi", "网约车", "司机已接单", "请认准粤B12345，白色轿车",
+                "{\"plateNumber\":\"粤A12345\"}");
+        assertTrue(taxi.text().contains("司机已接单"));
+        assertTrue(taxi.text().contains("请认准粤B12345，白色轿车"));
+        assertFalse(taxi.toSmartEdgeJson().contains("粤A12345"));
+    }
+
+    @Test public void fullNavigationAndGameWordingReachTheWire() {
+        String road = "前方200米右转进入中山路，然后直行经过第二个红绿灯，预计18:30到达目的地附近";
+        String game = "距离复活还剩 28 秒，点击返回游戏继续战斗";
+        var nav = notice("com.autonavi.minimap", "全程剩余12公里", "前方200米右转", road, "");
+        var flashback = notice("com.oplus.games", "王者荣耀", game, "", "");
+        assertEquals(road, nav.text());
+        assertEquals(game, flashback.text());
+        for (var p : List.of(nav, flashback)) {
+            var root = SimpleJson.parseObject(p.toSmartEdgeJson());
+            var capsule = (java.util.Map<?, ?>) root.get("notification.live.capsule");
+            assertEquals(p.title(), capsule.get("notification.live.capsuleTitle"));
+            assertEquals(p.text(), capsule.get("notification.live.capsuleContent"));
+            assertEquals(p.text(), root.get("notification.live.contentOverlay"));
+        }
+    }
+
     @Test public void gameRequiresTrustedSourceAndCurrentAction() {
         String countdown = "起飞倒计时 4秒";
         var flight = notice("航班 CA1234", countdown);
@@ -132,11 +198,11 @@ public class LiveContentRegressionTest {
         String stale = "{\"title\":\"复活倒计时\",\"reviveSeconds\":60}";
         var game = notice("com.oplus.games", "王者荣耀", "复活倒计时 2秒", "", stale);
         assertTrue(game.isGameFlashback());
-        assertEquals("2秒", game.capsuleContent());
+        assertEquals("复活倒计时 2秒", game.capsuleContent());
         assertFalse(game.toSmartEdgeJson().contains("60秒"));
         var bare = notice("com.oplus.games", "王者荣耀", "剩余2秒", "",
                 "{\"title\":\"复活倒计时\",\"text\":\"60秒\"}");
-        assertEquals("2秒", bare.capsuleContent());
+        assertEquals("剩余2秒", bare.capsuleContent());
         assertNull(notice("example.app", "复活倒计时", "2秒", "", "{\"launchPackage\":\"com.oplus.games\"}"));
     }
 
@@ -169,13 +235,13 @@ public class LiveContentRegressionTest {
         for (String landmark : List.of("中山路", "登机口", "上车点")) {
             var p = notice(pkg, "剩余12公里", "前方200米右转进入" + landmark, "", "");
             assertEquals("NAVIGATION", p.businessKind());
-            assertEquals("200米右转进入" + landmark, p.capsuleContent());
+            assertEquals("前方200米右转进入" + landmark, p.capsuleContent());
             assertFalse(p.capsuleContent().contains("12公里"));
         }
-        assertEquals("右转进入中山路", NavigationText.capsule("剩余12公里", "右转进入中山路"));
-        assertEquals("右转进入中山路", NavigationText.capsule("", "剩余12公里，右转进入中山路"));
+        assertEquals("右转进入中山路", NavigationText.maneuverForThrottle("剩余12公里", "右转进入中山路"));
+        assertEquals("右转进入中山路", NavigationText.maneuverForThrottle("", "剩余12公里，右转进入中山路"));
         var p = notice(pkg, "地图", "导航中", "前方200米右转进入中山路", "");
-        assertEquals("200米右转进入中山路", p.capsuleContent());
+        assertEquals("前方200米右转进入中山路", p.capsuleContent());
         assertTrue(LiveSemanticThrottle.immediate(notice(pkg, "剩余12公里", "前方110米右转进入中山路", "", ""),
                 notice(pkg, "剩余12公里", "前方100米右转进入中山路", "", "")));
     }

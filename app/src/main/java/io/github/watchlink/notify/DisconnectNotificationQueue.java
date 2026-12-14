@@ -240,14 +240,23 @@ public final class DisconnectNotificationQueue<T> {
      * Plans paced delivery without removing unsent items. Cancelling a timer on disconnect
      * therefore retains the original timestamp, deletion identity and capacity limit.
      */
-    public synchronized List<DeliveryItem<T>> snapshotForDelivery(long nowElapsedMs) {
-        pruneExpiredLocked(nowElapsedMs);
-        if (entries.isEmpty()) return List.of();
-        List<Entry<T>> snapshot = new ArrayList<>(entries.values());
+    public List<DeliveryItem<T>> snapshotForDelivery(long nowElapsedMs) {
+        return snapshotForDelivery(nowElapsedMs, ignored -> false);
+    }
+
+    /** An online replacement under a real cooldown must leave the vibration slot to another app. */
+    public List<DeliveryItem<T>> snapshotForDelivery(long nowElapsedMs,
+                                                    java.util.function.Predicate<T> quietNow) {
+        List<Entry<T>> snapshot;
+        synchronized (this) {
+            pruneExpiredLocked(nowElapsedMs);
+            if (entries.isEmpty()) return List.of();
+            snapshot = new ArrayList<>(entries.values());
+        }
 
         int vibratingIndex = -1;
         for (int i = snapshot.size() - 1; i >= 0; i--) {
-            if (!snapshot.get(i).originallySilent()) {
+            if (!snapshot.get(i).originallySilent() && !quietNow.test(snapshot.get(i).payload())) {
                 vibratingIndex = i;
                 break;
             }

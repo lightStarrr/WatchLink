@@ -7,6 +7,56 @@ import org.junit.After;
 import static org.junit.Assert.*;
 
 public class CloudPolicyTest {
+    private static WorkoutRecord workout(long time) {
+        return new WorkoutRecord(time, time + 60000, 257, 60000, 10, 1, 5, 70, 0, 0, "UTC");
+    }
+
+    @Test public void skippedWorkoutDoesNotPublishOrSettleAnUnrelatedNativeDay() throws Exception {
+        long t = java.time.Instant.parse("2026-12-05T04:00:00Z").toEpochMilli();
+        var row = workout(t);
+        var window = new CloudWriteWindow(new SyncBatch("a".repeat(64), t, t + 60000, List.of(), List.of(row)));
+        var existing = List.of(day("owner", 20261201, 20261201));
+        CloudPolicy.replace(existing);
+        CloudWriteWindow.Publisher publisher = b -> CloudPolicy.merge(CloudPolicy.imported("owner", b));
+        window.beforeWrite(false, null, publisher);
+        // Conflict found at preflight, or between preflight and the first mutation.
+        for (int failAt : new int[]{1, 2}) {
+            int[] checks = {0};
+            assertThrows(IllegalStateException.class, () -> window.withWorkout(row, () -> {
+                if (++checks[0] == failAt) throw new IllegalStateException("WORKOUT_OVERLAPS_OTHER_DEVICE");
+            }, () -> window.beforeWrite(false, null, publisher)));
+            assertEquals(failAt, checks[0]);
+        }
+        // Native readback already matches. There is no write to protect.
+        window.withWorkout(row, () -> {}, () -> {});
+        assertEquals(existing, CloudPolicy.snapshot());
+        String sql = "SELECT * FROM DBOneTimeSportStat WHERE sync_status=0";
+        assertEquals(sql, CloudPolicy.adaptSql(sql));
+    }
+
+    @Test public void sameDayPartialSuccessProtectsOnlyAcceptedWorkoutsAndKeepsOptOutLatched() throws Exception {
+        long t = java.time.Instant.parse("2026-12-05T04:00:00Z").toEpochMilli();
+        var skip = workout(t);
+        var accepted = workout(t + 3600000);
+        var later = workout(t + 7200000);
+        var window = new CloudWriteWindow(new SyncBatch("a".repeat(64), t, later.end(), List.of(),
+                List.of(skip, accepted, later)));
+        var published = new ArrayList<SyncBatch>();
+        window.beforeWrite(true, null, published::add);
+        window.withWorkout(skip, () -> {}, () -> {});
+        window.withWorkout(accepted, () -> {}, () -> {
+            window.beforeWrite(false, null, published::add);
+            assertEquals(List.of(accepted), published.get(0).workouts());
+            window.beforeWrite(true, null, published::add);
+        });
+        window.withWorkout(later, () -> {}, () -> window.beforeWrite(true, null, published::add));
+        assertEquals(2, published.size());
+        assertEquals(List.of(later), published.get(1).workouts());
+        var ranges = CloudPolicy.compact(published.stream().flatMap(b -> CloudPolicy.imported("owner", b).stream()).toList());
+        assertEquals(1, ranges.stream().filter(r -> r.table().equals("DBOneTimeSportStat")).count());
+        assertFalse(ranges.stream().anyMatch(r -> r.table().equals("DBOneTimeSport") && r.from() <= t));
+    }
+
     @Test public void nativeSummaryDatesUsePhoneCalendarAcrossMidnight() {
         long at=java.time.Instant.parse("2026-12-31T18:00:00Z").toEpochMilli();
         var samples=List.of(new SyncRecord(SyncRecord.OXYGEN,at,at+1,95,0,0,10,"UTC"),

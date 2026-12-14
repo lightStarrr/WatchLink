@@ -17,7 +17,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -38,8 +37,8 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
                 t.setDaemon(true);
                 return t;
             });
-    private ClockNovemberOccurrence bound;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ClockRingEnd endings = new ClockRingEnd(worker, main::postDelayed);
     private final ClockRingConfirmation confirmation = new ClockRingConfirmation(worker,
             (job, delay) -> main.postDelayed(job, delay), System::currentTimeMillis, SystemClock::elapsedRealtime);
     private ClockEarlyCapture early;
@@ -120,11 +119,7 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
                         ProbeLog.info("CLOCK_TERMINAL_UNCONFIRMED");
                         return;
                     }
-                    try {
-                        worker.execute(() -> finish(c, stop));
-                    } catch (RejectedExecutionException full) {
-                        ProbeLog.info("CLOCK_TERMINAL_UNCONFIRMED");
-                    }
+                    endings.submit(() -> finish(c, stop));
                 });
     }
 
@@ -157,25 +152,17 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
         }
     }
 
-    @Override public void destroyed(ClockNovemberOccurrence ring, PhoneRingWire.Event start) {
-        if (!current.compareAndSet(ring, null)) return; // A verified STOP or replacement already took ownership.
-        confirmation.cancel();
-        earlyEntry = null;
-        Runnable finish = () -> {
-            if (bound != ring) return;
-            bound = null;
-            if (start != null) actions.occurrence(new PhoneRingWire.Event(start.key(), false,
-                    System.currentTimeMillis(), SystemClock.elapsedRealtime(), 0));
-        };
-        enqueueDestroyed(finish);
-    }
-
-    private void enqueueDestroyed(Runnable finish) {
-        if (closed) return;
-        try { worker.execute(finish); }
-        catch (RejectedExecutionException full) {
-            main.postDelayed(() -> enqueueDestroyed(finish), 250);
+    @Override public void destroyed(ClockNovemberOccurrence ring) {
+        if (current.compareAndSet(ring, null)) {
+            confirmation.cancel();
+            earlyEntry = null;
         }
+        // STOP revokes action authority immediately, even when its DB readback later fails.
+        // Destruction independently proves this service is no longer ringing.
+        endings.submit(() -> {
+            var end = endings.take(ring, System.currentTimeMillis(), SystemClock.elapsedRealtime());
+            if (end != null) actions.occurrence(end);
+        });
     }
 
     boolean hasActiveRing() {
@@ -185,6 +172,7 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     void close() {
         closed = true;
         confirmation.cancel();
+        endings.close();
         main.removeCallbacksAndMessages(null);
         if (actions != null) actions.close();
         worker.shutdownNow();
@@ -199,7 +187,7 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
         int configured = read.rows.get(ring.parent).snooze;
         PhoneRingWire.Event start = PhoneRingWire.Event.ring(ring.key(), started, elapsed, ring.snoozes,
                 configured, actions.nativeAllowsSnooze(ring, configured), actions.actionsResolved());
-        bound = ring;
+        endings.bind(ring, start);
         actions.bound(ring, start);
         ProbeLog.info("CLOCK_RING_BOUND");
         actions.occurrence(start);
@@ -252,7 +240,7 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     }
 
     @Override public boolean stillRinging(Context app, ClockNovemberOccurrence ring) throws Exception {
-        if (!isCurrent(ring) || bound != ring || actions == null || !actions.capturedInstanceCurrent(ring)) return false;
+        if (!isCurrent(ring) || !endings.owns(ring) || actions == null || !actions.capturedInstanceCurrent(ring)) return false;
         ClockInventory read = stable(app);
         ClockInventory.Schedule row = read.schedules.get(ring.schedule);
         return isCurrent(ring) && actions.capturedInstanceCurrent(ring) && sameParent(read, ring) && ring.actionableRow(row);
@@ -275,30 +263,17 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     }
 
     private void finish(Context c, Stop stop) {
-        boolean wasBound = bound == stop.ring;
-        if (wasBound) {
-            bound = null;
-            for (int attempt = 0; attempt < 3; attempt++) {
-                try {
-                    if (attempt != 0) Thread.sleep(150L * attempt);
-                    ClockInventory read = stable(c);
-                    if (terminalParent(read, stop)
-                            && stop.ring.terminal(stop.dismissed, read.schedules.get(stop.ring.schedule), stop.at)) {
-                        ProbeLog.info(stop.dismissed ? "CLOCK_DISMISS_BOUND" : "CLOCK_SNOOZE_BOUND");
-                        if (actions != null) actions.terminal(stop.claim, stop.dismissed, true);
-                        PhoneRingWire.Event end = new PhoneRingWire.Event(stop.ring.key(), false, stop.at, stop.elapsed, 0);
-                        if (actions != null) actions.occurrence(end);
-                        return;
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception unavailable) {
-                    // Retry brief snapshot races within the callback window.
-                }
-            }
+        var end = endings.verifiedStop(stop.ring, stop.at, stop.elapsed, () -> {
+            ClockInventory read = stable(c);
+            return terminalParent(read, stop)
+                    && stop.ring.terminal(stop.dismissed, read.schedules.get(stop.ring.schedule), stop.at);
+        });
+        if (actions != null) actions.terminal(stop.claim, stop.dismissed, end != null);
+        if (end == null) {
+            ProbeLog.info("CLOCK_TERMINAL_UNCONFIRMED");
+            return;
         }
-        if (actions != null) actions.terminal(stop.claim, stop.dismissed, false);
-        ProbeLog.info("CLOCK_TERMINAL_UNCONFIRMED");
+        ProbeLog.info(stop.dismissed ? "CLOCK_DISMISS_BOUND" : "CLOCK_SNOOZE_BOUND");
+        if (actions != null) actions.occurrence(end);
     }
 }

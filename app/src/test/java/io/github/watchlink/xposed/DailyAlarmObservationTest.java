@@ -169,6 +169,62 @@ public class DailyAlarmObservationTest {
         assertNull(windows.arm("alarm", 8, 1000, 500, "watch", id("alarm", 8), 1102, 602, true));
     }
 
+    @Test public void delayedClockCaptureCanRetryAfterNewerCalendarOrTimerReleasesSlot() {
+        for (TargetProfile source : new TargetProfile[]{TargetProfile.CALENDAR, TargetProfile.CLOCK}) {
+            var session = new DailyAlarmObservation();
+            int otherId = source == TargetProfile.CLOCK ? 0x30000007 : 7;
+            assertEquals("READY", session.arm(source, "other", otherId, 1100, 600, "watch",
+                    id("other", otherId), 1200, 700, true));
+            assertEquals("BUSY", session.arm("alarm", 8, 1000, 500, "watch", id("alarm", 8), 1300, 800, true));
+            assertTrue(session.end(source, "other", otherId, 1500, 1000));
+            assertEquals("READY", session.arm("alarm", 8, 1000, 500, "watch", id("alarm", 8), 3300, 2800, true));
+            assertTrue(session.end("alarm", 8, 3400, 2900));
+            assertEquals("UNAVAILABLE", session.arm("older", 9, 999, 499, "watch", id("older", 9), 3500, 3000, true));
+        }
+    }
+
+    @Test public void busyDoesNotRenewFreshnessOrBypassAnEarlyEnd() {
+        assertEquals("READY", windows.arm(TargetProfile.CALENDAR, "calendar", 7, 1100, 600,
+                "watch", id("calendar", 7), 1200, 700, true));
+        assertEquals("BUSY", windows.arm("clock", 8, 1000, 500, "watch", id("clock", 8), 1300, 800, true));
+        assertFalse(windows.end(TargetProfile.CLOCK, "clock", 8, 1400, 900));
+        assertTrue(windows.end(TargetProfile.CALENDAR, "calendar", 7, 1500, 1000));
+        assertNull(windows.arm("clock", 8, 1000, 500, "watch", id("clock", 8), 3300, 2800, true));
+        assertEquals("UNAVAILABLE", windows.arm("late", 9, 1000, 500, "watch", id("late", 9), 16000, 15500, true));
+    }
+
+    @Test public void delayedDispatchUsesOriginalDeadlineAndCannotLoseItsCloseOnReplacement() throws Exception {
+        assertEquals("READY", windows.arm("first", 7, 1000, 1000, "watchA", id("first", 7), 9000, 9000, true));
+        windows.markDirectDispatched("first", 7);
+        var first = windows.owner();
+        assertEquals(592000, first.remaining(9000));
+        assertNull(windows.takeExpired(600999, 600999));
+        assertFalse(windows.active(601001, 601001));
+        assertEquals(0, first.remaining(601001));
+        assertEquals("BUSY", windows.arm("next", 8, 601002, 601002, "watchB", id("next", 8), 601002, 601002, true));
+        assertSame(first, windows.takeExpired(601002, 601002));
+        assertEquals("watchA", first.device());
+        assertTrue(first.matchesRoute(io.github.watchlink.alarm.probe.DeviceToken.of("watchA")));
+        assertFalse(first.matchesRoute(io.github.watchlink.alarm.probe.DeviceToken.of("watchB")));
+        assertFalse(first.matchesRoute(null));
+        assertFalse(first.toString().contains("watchA"));
+        assertTrue(first.matches(TargetProfile.CLOCK, "first", 7));
+        assertNull(windows.takeExpired(601002, 601002));
+        assertEquals("READY", windows.arm("next", 8, 601002, 601002, "watchB", id("next", 8), 601002, 601002, true));
+        assertFalse(windows.end(TargetProfile.CLOCK, "first", 7, 602000, 602000));
+        assertFalse(windows.claimExpiredClose(TargetProfile.CLOCK, "first", 7, 609000));
+        assertEquals("watchB", windows.owner().device());
+        assertTrue(windows.end("next", 8, 609001, 609001));
+    }
+
+    @Test public void clockCorrectionDrainsOldOwnerBeforeAnotherOpen() {
+        armSdk();
+        var first = windows.owner();
+        assertSame(first, windows.takeExpired(900, 510));
+        assertFalse(windows.end("first", 7, 901, 511));
+        assertEquals("READY", windows.arm("next", 8, 902, 512, "watch", id("next", 8), 902, 512, true));
+    }
+
     @Test public void wallClockJumpRejectsWatchActionsButOwnerEndStillClosesExactlyOnce() {
         for (long wall : new long[]{995, 602000}) {
             DailyAlarmObservation session = new DailyAlarmObservation();

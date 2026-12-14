@@ -43,11 +43,16 @@ public class SyncHistoryTest {
         for (String date : List.of("2026-12-09T12:00:00Z", "2026-11-08T12:00:00Z")) {
             long now = time(date);
             for (ZoneId zone : List.of(ZoneOffset.UTC, ZoneId.of("America/New_York"), ZoneId.of("Asia/Shanghai"))) {
-                var recent = SyncWindowPlan.create(mask, now, zone).get(0);
+                var recent = SyncWindowPlan.create(mask, now, zone);
                 var lastHistory = history.pending(mask, now, zone, w -> false).get(0);
-                assertEquals(lastHistory.until(), recent.from());
-                assertEquals(20, Instant.ofEpochMilli(recent.from()).atZone(zone).getHour());
-                assertEquals(now, recent.until());
+                long edge = lastHistory.until();
+                for (var slice : recent) {
+                    assertEquals(edge, slice.from());
+                    assertEquals(20, Instant.ofEpochMilli(slice.from()).atZone(zone).getHour());
+                    assertTrue(slice.split().isEmpty());
+                    edge = slice.until();
+                }
+                assertEquals(now, edge);
             }
         }
     }

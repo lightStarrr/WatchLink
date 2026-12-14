@@ -7,15 +7,16 @@ import java.util.*;
 import static org.junit.Assert.*;
 
 public class HealthSyncModelTest {
-    @Test public void sourceWindowKeepsIndependentNapAndOnlyTheRequiredLookbackStages() {
-        long hour = 3600000, from = 3 * hour;
+    @Test public void sourceWindowKeepsIndependentNapAndOnlyTheRequiredAdjacentStages() {
+        long hour = 3600000, from = 20 * hour;
         SyncRecord olderNap = new SyncRecord(SyncRecord.SLEEP, hour, 2 * hour, 6, 0, 0, 0, "UTC");
-        SyncRecord earlierStage = new SyncRecord(SyncRecord.SLEEP, 2 * hour, from, 3, 0, 0, 0, "UTC");
-        SyncRecord report = new SyncRecord(SyncRecord.SLEEP_WINDOW, 2 * hour, 4 * hour, 0, 0, 0, 0, "UTC");
-        SyncRecord nap = new SyncRecord(SyncRecord.SLEEP, 10 * hour, 10 * hour + 20 * 60000, 6, 0, 0, 0, "UTC");
-        var rows = new java.util.ArrayList<>(java.util.List.of(olderNap, earlierStage, report, nap));
-        HuaweiHealthReader.retainSleepStages(rows, from);
-        assertEquals(java.util.List.of(earlierStage, report, nap), rows);
+        SyncRecord earlierStage = new SyncRecord(SyncRecord.SLEEP, from - hour, from + hour, 3, 0, 0, 0, "UTC");
+        SyncRecord report = new SyncRecord(SyncRecord.SLEEP_WINDOW, from, from + 2 * hour, 0, 0, 0, 0, "UTC");
+        SyncRecord nap = new SyncRecord(SyncRecord.SLEEP, 30 * hour, 30 * hour + 20 * 60000, 6, 0, 0, 0, "UTC");
+        var window = new SleepSourceWindow(from, from + 24 * hour, from + 30 * hour, ZoneOffset.UTC);
+        for (var row : List.of(olderNap, earlierStage, report, nap)) window.add(row, 1, null);
+        var rows = window.records();
+        assertEquals(List.of(earlierStage, report, nap), rows);
         var sessions = SleepTimeline.normalize(rows);
         assertEquals(2, sessions.size());
         assertEquals(20, sessions.get(1).sleepMinutes());

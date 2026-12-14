@@ -76,10 +76,6 @@ final class HealthAlarmBridge extends BroadcastReceiver {
     private volatile boolean sdkObserverReady;
     private volatile String symbolSource = "DEGRADED";
 
-    private volatile TargetProfile activeDailySource;
-    private volatile String activeDailyRun;
-    private volatile int activeDailyReminder;
-    private volatile String activeDailyDevice;
     private ScheduledFuture<?> dailySafetyClose;
 
     private volatile String lastDispatchMode = "NONE";
@@ -385,7 +381,7 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         HealthWifiBridge wifi = wifiBridge;
         HealthLiveWindowBridge live = liveBridge;
         HealthRawCommandBridge raw = rawCommandBridge;
-        return anySessionArmed()
+        return anySessionArmed() || daily.owner() != null
                 || (wifi != null && wifi.isBusy())
                 || (live != null && live.isBusy())
                 || (raw != null && raw.isCapturing())
@@ -508,11 +504,11 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         long wall = System.currentTimeMillis(), elapsed = SystemClock.elapsedRealtime();
         if (DailyAlarmWire.END.equals(intent.getAction())) {
             boolean closeWatch = intent.getBooleanExtra("closeWatch", true);
+            var owner = daily.owner();
             boolean shouldClose = daily.end(source, run, reminder, wall, elapsed);
-            if (source == activeDailySource && run.equals(activeDailyRun) && reminder == activeDailyReminder) {
-                cancelDailyTimeout(run);
-                if (shouldClose && closeWatch) sender.close(run, reminder, activeDailyDevice);
-                clearActiveDailyMeta();
+            if (owner != null && owner.matches(source, run, reminder)) {
+                cancelDailyTimeout();
+                if (shouldClose && closeWatch) closeDaily(owner);
             }
             return;
         }
@@ -555,6 +551,7 @@ final class HealthAlarmBridge extends BroadcastReceiver {
             }
         }
 
+        closeExpiredDaily();
         String deviceMac = null;
         if (sdkObserverReady && readiness != null) {
             WatchCheck check = checkWatch();
@@ -565,6 +562,8 @@ final class HealthAlarmBridge extends BroadcastReceiver {
             deviceMac = check.rawDevice();
         }
 
+        wall = System.currentTimeMillis();
+        elapsed = SystemClock.elapsedRealtime();
         String armed = daily.arm(source, run, reminder, at, start, deviceMac, identifier, wall, elapsed,
                 sdkObserverReady && deviceMac != null);
         if (armed == null) return;
@@ -581,10 +580,6 @@ final class HealthAlarmBridge extends BroadcastReceiver {
             return;
         }
 
-        activeDailySource = source;
-        activeDailyRun = run;
-        activeDailyReminder = reminder;
-        activeDailyDevice = deviceMac;
         lastActionSource = "NONE";
 
         HealthExternalSender.Dispatch dispatch = sender.open(
@@ -595,18 +590,17 @@ final class HealthAlarmBridge extends BroadcastReceiver {
             if (deliveryRetry && !daily.releaseUndispatched(run, reminder)) {
                 // Direct send was entered: an exception does not prove that nothing reached the watch.
                 daily.dispatched(run, reminder, "DISPATCH_UNCONFIRMED");
-                scheduleDailyTimeout(source, run, reminder, deviceMac);
+                scheduleDailyTimeout();
                 dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder,
                         "DISPATCH_UNCONFIRMED", System.currentTimeMillis(), SystemClock.elapsedRealtime()), dispatch.mode());
                 return;
             }
             daily.abort(run, reminder);
-            clearActiveDailyMeta();
             dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, dispatch.error(), wall, elapsed), "");
             return;
         }
 
-        scheduleDailyTimeout(source, run, reminder, deviceMac);
+        scheduleDailyTimeout();
         String sentKind = dispatch.isDirect() ? "SENT_DIRECT" : "SENT";
         daily.dispatched(run, reminder, sentKind);
         dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, sentKind,
@@ -623,42 +617,48 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         }
     }
 
-    private void scheduleDailyTimeout(TargetProfile source, String run, int reminder, String deviceMac) {
-        if (dailySafetyClose != null) dailySafetyClose.cancel(false);
+    private void scheduleDailyTimeout() {
+        cancelDailyTimeout();
+        var owner = daily.owner();
+        if (owner == null) return;
         dailySafetyClose = worker.schedule(() -> {
-            long nowElapsed = SystemClock.elapsedRealtime();
-            if (source == activeDailySource && run.equals(activeDailyRun) && reminder == activeDailyReminder) {
-                if (daily.claimExpiredClose(source, run, reminder, nowElapsed)) sender.close(run, reminder, deviceMac);
-                clearActiveDailyMeta();
-            }
-        }, DailyAlarmWire.MAX_WINDOW, TimeUnit.MILLISECONDS);
+            if (owner != daily.owner()) return;
+            dailySafetyClose = null;
+            long now = SystemClock.elapsedRealtime();
+            if (owner.remaining(now) > 0) scheduleDailyTimeout();
+            else if (daily.claimExpiredClose(owner.source(), owner.run(), owner.reminder(), now)) closeDaily(owner);
+        }, owner.remaining(SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
     }
 
-    private void cancelDailyTimeout(String run) {
-        if (run.equals(activeDailyRun) && dailySafetyClose != null) {
+    private void cancelDailyTimeout() {
+        if (dailySafetyClose != null) {
             dailySafetyClose.cancel(false);
             dailySafetyClose = null;
         }
     }
 
     private void cancelActiveDailyFor(TargetProfile source, boolean timer) {
-        if (source == null || source != activeDailySource || timer != TimerRing.timerNotice(activeDailyReminder)) return;
-        String run = activeDailyRun;
-        int reminder = activeDailyReminder;
-        String deviceMac = activeDailyDevice;
-        if (run == null || reminder <= 0) return;
-        long wall = System.currentTimeMillis(), elapsed = SystemClock.elapsedRealtime();
-        boolean shouldClose = daily.end(source, run, reminder, wall, elapsed);
-        cancelDailyTimeout(run);
-        if (shouldClose) sender.close(run, reminder, deviceMac);
-        clearActiveDailyMeta();
+        var owner = daily.owner();
+        if (owner == null || source != owner.source() || timer != TimerRing.timerNotice(owner.reminder())) return;
+        cancelDailyTimeout();
+        if (daily.end(source, owner.run(), owner.reminder(), System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+            closeDaily(owner);
     }
 
-    private void clearActiveDailyMeta() {
-        activeDailySource = null;
-        activeDailyRun = null;
-        activeDailyReminder = 0;
-        activeDailyDevice = null;
+    private void closeExpiredDaily() {
+        var expired = daily.takeExpired(System.currentTimeMillis(), SystemClock.elapsedRealtime());
+        if (expired == null) return;
+        cancelDailyTimeout();
+        closeDaily(expired);
+    }
+
+    private void closeDaily(DailyAlarmObservation.Owner owner) {
+        // ExternalPhoneService routes to the current watch. Never send an old ID across a handover.
+        if (!owner.matchesRoute(readiness == null ? null : readiness.connectedToken())) {
+            ProbeLog.info("HEALTH_DISPATCH_FAILED result=WATCH_UNAVAILABLE");
+            return;
+        }
+        sender.close(owner.run(), owner.reminder(), owner.device());
     }
 
     private void observeServiceIntent(Intent incoming, ComponentName expected) {
@@ -1085,6 +1085,7 @@ final class HealthAlarmBridge extends BroadcastReceiver {
     }
 
     private void startManualTestLocked() {
+        closeExpiredDaily();
         if (daily.active(System.currentTimeMillis(), SystemClock.elapsedRealtime()) || activeTest != null) {
             testState = "BUSY";
             return;

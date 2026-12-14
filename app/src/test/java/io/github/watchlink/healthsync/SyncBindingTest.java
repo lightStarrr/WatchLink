@@ -7,6 +7,17 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class SyncBindingTest {
+    @Test public void accountChangesAreTerminalAcrossOldAndNewHosts() {
+        for (String code : java.util.List.of("HUAWEI_ACCOUNT_CHANGED", "SOURCE_ACCOUNT_CHANGED",
+                "OPPO_ACCOUNT_CHANGED", "SYNC_ACCOUNT_CHANGED")) {
+            assertTrue(SyncBinding.accountChanged(code));
+            assertTrue(SyncBinding.accountChanged(HealthSyncTransport.sourceError(code)));
+        }
+        assertEquals("SOURCE_ACCOUNT_CHANGED", HealthSyncTransport.sourceError("HUAWEI_ACCOUNT_CHANGED"));
+        assertEquals("SOURCE_READ_FAILED", HealthSyncTransport.sourceError("invalid host error"));
+        assertFalse(SyncBinding.accountChanged("SOURCE_READ_FAILED"));
+    }
+
     @Test public void onlyNewOptInAllowsAccountOrSourceChange() {
         var values = new HashMap<String,String>();
         var loader = getClass().getClassLoader();

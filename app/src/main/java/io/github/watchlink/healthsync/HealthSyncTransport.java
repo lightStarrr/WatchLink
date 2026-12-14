@@ -36,7 +36,7 @@ public final class HealthSyncTransport {
                     } else if (code == 4) {
                         data.enforceNoDataAvail();if(known==null||known.isEmpty())return false;result.complete(new byte[0]);
                     } else if (code == 3) {
-                        String error=data.readString();data.enforceNoDataAvail(); result.completeExceptionally(new IllegalStateException(error!=null&&error.matches("[A-Z_]{3,80}")?error:"SOURCE_READ_FAILED"));
+                        String error=data.readString();data.enforceNoDataAvail(); result.completeExceptionally(new IllegalStateException(sourceError(error)));
                     } else return false;
                     if (reply != null) reply.writeNoException();
                     return true;
@@ -66,9 +66,12 @@ public final class HealthSyncTransport {
         finally { data.recycle(); ack.recycle(); }
     }
     public static void unchanged(IBinder reply,String nonce)throws Exception {Parcel p=Parcel.obtain();try{p.writeString(nonce);reply.transact(4,p,null,IBinder.FLAG_ONEWAY);}finally{p.recycle();}}
+    static String sourceError(String error) {
+        return error != null && error.matches("[A-Z_]{3,80}") ? SyncBinding.sourceError(error) : "SOURCE_READ_FAILED";
+    }
     public static void fail(IBinder reply,String nonce,String error) {
         Parcel data = Parcel.obtain();
-        try { data.writeString(nonce);data.writeString(error); reply.transact(3, data, null, IBinder.FLAG_ONEWAY); }
+        try { data.writeString(nonce);data.writeString(sourceError(error)); reply.transact(3, data, null, IBinder.FLAG_ONEWAY); }
         catch (Exception ignored) {} finally { data.recycle(); }
     }
     private HealthSyncTransport() {}

@@ -31,7 +31,7 @@ public final class HealthSyncSession implements AutoCloseable {
             if(getCallingUid()!=uid||SystemClock.elapsedRealtime()>deadline||result.isDone())return false;
             if(!nonce.equals(data.readString()))return false;
             if(code==1){IBinder binder=data.readStrongBinder();String source=data.readString();int size=data.readInt();if(size<0||size>SyncHistory.BITS.size())return false;java.util.Map<Integer,Long> bounds=new java.util.HashMap<>();for(int i=0;i<size;i++){int bit=data.readInt();long first=data.readLong();if(bounds.put(bit,first)!=null)return false;}SyncHistory history=new SyncHistory(source,bounds);data.enforceNoDataAvail();if(binder==null)return false;result.complete(new Opened(binder,history));}
-            else if(code==3){String error=data.readString();data.enforceNoDataAvail();result.completeExceptionally(new IllegalStateException(error));}else return false;
+            else if(code==3){String error=data.readString();data.enforceNoDataAvail();result.completeExceptionally(new IllegalStateException(HealthSyncTransport.sourceError(error)));}else return false;
             return true;
         }};
         Bundle extras=new Bundle();extras.putBinder("reply",callback);extras.putString("nonce",nonce);
@@ -59,7 +59,7 @@ public final class HealthSyncSession implements AutoCloseable {
                 if(closed.get()||(enabled.getAsInt()&mask)!=mask)throw new IllegalStateException("SYNC_DISABLED");
                 pending.set(false);
                 if(batch.contentHash().equals(known))HealthSyncTransport.unchanged(callback,nonce);else HealthSyncTransport.send(callback,nonce,batch);
-            },e->{Throwable cause=e;while(cause.getCause()!=null)cause=cause.getCause();String error=cause.getMessage();HealthSyncTransport.fail(callback,nonce,error!=null&&error.matches("[A-Z_]{3,80}")?error:"SOURCE_READ_FAILED");});
+            },e->{Throwable cause=e;while(cause.getCause()!=null)cause=cause.getCause();HealthSyncTransport.fail(callback,nonce,cause.getMessage());});
             return true;
         }};
         Parcel p=Parcel.obtain();try{p.writeString(nonce);p.writeStrongBinder(endpoint);p.writeString(history.source());p.writeInt(history.bounds().size());for(var e:history.bounds().entrySet()){p.writeInt(e.getKey());p.writeLong(e.getValue());}if(!reply.transact(1,p,null,IBinder.FLAG_ONEWAY))throw new IllegalStateException("TARGET_SESSION_EXPIRED");}catch(Exception e){close.run();expiry.cancel(false);reply.unlinkToDeath(death,0);throw e;}finally{p.recycle();}
@@ -74,7 +74,7 @@ public final class HealthSyncSession implements AutoCloseable {
                 if(code==1){if(data.dataAvail()>ChunkAccumulator.CHUNK_SIZE+32)return false;int index=data.readInt();byte[] bytes=data.createByteArray();data.enforceNoDataAvail();chunks.append(index,bytes);}
                 else if(code==2){int count=data.readInt();data.enforceNoDataAvail();result.complete(chunks.finish(count));}
                 else if(code==4){data.enforceNoDataAvail();if(known.isEmpty())return false;result.complete(new byte[0]);}
-                else if(code==3){String error=data.readString();data.enforceNoDataAvail();result.completeExceptionally(new IllegalStateException(error!=null&&error.matches("[A-Z_]{3,80}")?error:"SOURCE_READ_FAILED"));}else return false;
+                else if(code==3){String error=data.readString();data.enforceNoDataAvail();result.completeExceptionally(new IllegalStateException(HealthSyncTransport.sourceError(error)));}else return false;
                 if(reply!=null)reply.writeNoException();return true;
             }catch(Exception invalid){result.completeExceptionally(new IllegalStateException("INVALID_SOURCE_REPLY"));return false;}
         }};

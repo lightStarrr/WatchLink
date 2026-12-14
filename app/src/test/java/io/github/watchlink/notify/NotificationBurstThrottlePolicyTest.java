@@ -9,6 +9,56 @@ import org.junit.Test;
 
 public class NotificationBurstThrottlePolicyTest {
 
+    private static NotificationBurstThrottlePolicy.Plan plan(NotificationBurstThrottlePolicy policy, long at) {
+        return policy.plan(true, 10, "example.app", "msg", false, false, false, false, false, at);
+    }
+
+    @Test public void replacingAQueuedPostTwiceConsumesNoCooldownUntilSuccessfulReplay() {
+        var policy = new NotificationBurstThrottlePolicy();
+        var queue = new DisconnectNotificationQueue<Long>(time -> time);
+        queue.confirmTarget("A");
+        queue.stage("K", 1000L, 1000, false);
+        assertTrue(queue.confirmTarget("A"));
+        for (long time : new long[]{2100, 2200}) {
+            assertTrue(queue.replacePending("K", time, time, false));
+            assertFalse(plan(policy, time).silence());
+        }
+        var items = queue.snapshotForDelivery(3500, ignored -> plan(policy, 3500).silence());
+        assertEquals(1, items.size());
+        var item = items.get(0);
+        assertEquals(Long.valueOf(2200), item.payload());
+        assertFalse(item.forceSilent());
+        var first = plan(policy, 3500);
+        assertFalse(first.silence());
+        assertEquals(0, policy.trackedCount());
+        assertEquals(DisconnectNotificationQueue.Submission.FAILED, queue.deliverIfCurrent(item, 3500, () -> false));
+        var retry = plan(policy, 3850);
+        assertFalse(retry.silence());
+        assertEquals(DisconnectNotificationQueue.Submission.ACCEPTED, queue.deliverIfCurrent(item, 3850, () -> true));
+        policy.submitted(retry, 3850);
+        assertTrue(plan(policy, 13849).silence());
+        assertFalse(plan(policy, 13850).silence());
+    }
+
+    @Test public void realCooldownAndOriginalSilenceLeaveTheSlotToAnotherApp() {
+        var policy = new NotificationBurstThrottlePolicy();
+        var queue = new DisconnectNotificationQueue<String>();
+        policy.submitted(plan(policy, 1000), 1000);
+        queue.stage("other", "other", 1200, false);
+        queue.stage("K", "offline", 1300, false);
+        assertTrue(queue.replacePending("K", "replacement", 2100, false));
+        queue.stage("quiet", "silent", 2200, true);
+        var batch = queue.snapshotForDelivery(3500,
+                item -> "replacement".equals(item) && plan(policy, 3500).silence());
+        assertFalse(batch.get(0).forceSilent());
+        assertTrue(batch.get(1).forceSilent());
+        assertTrue(batch.get(2).forceSilent());
+        var outstanding = plan(policy, 11000);
+        policy.clear();
+        policy.submitted(outstanding, 11001);
+        assertFalse(plan(policy, 11002).silence());
+    }
+
     @Test
     public void fixedWindowSilencesSubsequentSameAppWithinInterval() {
         NotificationBurstThrottlePolicy policy = new NotificationBurstThrottlePolicy();

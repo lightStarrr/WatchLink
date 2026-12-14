@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import io.github.watchlink.timer.TimerCards;
+import io.github.watchlink.validation.DailyAlarmWire;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -290,6 +291,7 @@ final class HealthLiveWindowBridge {
 
     boolean isBusy() {
         return activeTestPayload != null
+                || gameRevive.hasPendingAlert(SystemClock.elapsedRealtime())
                 || startupEvents.pending(System.currentTimeMillis(), SystemClock.elapsedRealtime());
     }
 
@@ -315,6 +317,10 @@ final class HealthLiveWindowBridge {
             // Only CLOSE may resume from memory. Opens require a fresh source event/snapshot.
             pumpDelivery();
             requestSourceRefresh();
+            if (settings.isTimerEnabled() && settings.isTimerLiveWindowEnabled()) {
+                try { DailyAlarmWire.requestTimerCards(app); }
+                catch (RuntimeException failure) { ProbeLog.failure("HEALTH_LIVE_REFRESH", failure); }
+            }
         }
         scheduleDelivery();
         activeDeliveryRefresh.update();

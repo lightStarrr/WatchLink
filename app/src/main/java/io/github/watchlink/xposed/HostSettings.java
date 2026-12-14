@@ -320,6 +320,10 @@ final class HostSettings {
         return readBoolean(WatchLinkPrefs.KEY_NOTIFY_DISCONNECT_STAGE_ENABLED);
     }
 
+    boolean shouldCaptureNotificationEvent(boolean removed) {
+        return isNotifyRemovalSyncEnabled() || (removed && isNotifyDisconnectStageEnabled());
+    }
+
     boolean isNotifyBurstThrottleEnabled() {
         return readBoolean(WatchLinkPrefs.KEY_NOTIFY_BURST_THROTTLE_ENABLED);
     }
@@ -527,6 +531,11 @@ final class HostSettings {
 
     boolean setLocalNotifyDisconnectStageFallback(boolean enabled) {
         return local.edit().putBoolean(WatchLinkPrefs.KEY_NOTIFY_DISCONNECT_STAGE_ENABLED, enabled).commit();
+    }
+
+    /** Daemon's listener must see this before its next callback. Defer disk I/O off the main thread. */
+    void mirrorDisconnectStage(boolean enabled) {
+        local.edit().putBoolean(WatchLinkPrefs.KEY_NOTIFY_DISCONNECT_STAGE_ENABLED, enabled).apply();
     }
 
     boolean setLocalNotifyBurstThrottleFallback(boolean enabled) {

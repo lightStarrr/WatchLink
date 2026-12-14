@@ -291,7 +291,9 @@ public class PantanalFluidParserTest {
         assertNotNull(gameDaemon);
         assertTrue(gameDaemon.isGameFlashback());
         assertEquals(LiveWindowPayload.EVENT_QUEUE, gameDaemon.eventType());
-        assertEquals("起飞 15秒", gameDaemon.text());
+        assertEquals("和平精英", gameDaemon.title());
+        assertEquals("起飞倒计时 15秒", gameDaemon.text());
+        assertEquals(gameDaemon.text(), gameDaemon.capsuleContent());
     }
 
     @Test public void trackerSeparatesGameFlashbackFromRegularLiveWindowsAndAllowsOneSecondTicks() {

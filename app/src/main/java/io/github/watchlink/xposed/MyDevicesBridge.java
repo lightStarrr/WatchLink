@@ -836,6 +836,23 @@ final class MyDevicesBridge {
             final Object receiver;
             String announcedId; // Worker only, never carried over to a replacement registration.
             Binding(Object receiver) { this.receiver = receiver; }
+
+            // The host indexes incremental events by device ID. Commit each transition
+            // only after its callback returns, so a failure can be retried independently.
+            void publish(String next, Method add, Method update, Method remove,
+                         java.util.function.BooleanSupplier stillCurrent) throws ReflectiveOperationException {
+                if (announcedId != null && !announcedId.equals(next)) {
+                    remove.invoke(receiver, announcedId, false, VIRTUAL_PKG);
+                    announcedId = null;
+                }
+                if (next == null || !stillCurrent.getAsBoolean()) return;
+                if (next.equals(announcedId)) {
+                    update.invoke(receiver, next);
+                } else {
+                    add.invoke(receiver, next);
+                    announcedId = next;
+                }
+            }
         }
 
         private boolean pending;
@@ -887,26 +904,29 @@ final class MyDevicesBridge {
         if (observers.current() == null) recoverObserverOnWorker();
         var binding = observers.current();
         if (binding == null || !active || !isCardEnabled()) return;
-        try {
-            if (!snap.deviceId().equals(binding.announcedId)) {
-                observerOnAdd.invoke(binding.receiver, snap.deviceId());
-                binding.announcedId = snap.deviceId();
-            } else {
-                observerOnUpdated.invoke(binding.receiver, snap.deviceId());
-            }
-        } catch (ReflectiveOperationException | RuntimeException error) {
-            ProbeLog.failure("MYDEVICES_CARD_DEGRADED source=MY_DEVICES operation=OBSERVER_UPDATE", error);
-        }
+        publishObserverLocked(binding, snap.deviceId(), true);
     }
 
     private void removeFromObserverLocked() {
         var binding = observers.current();
         if (binding == null || binding.announcedId == null) return;
+        publishObserverLocked(binding, null, true);
+    }
+
+    private void publishObserverLocked(ObserverSlot.Binding binding, String next, boolean retry) {
         try {
-            observerOnRemoved.invoke(binding.receiver, binding.announcedId, false, VIRTUAL_PKG);
-            binding.announcedId = null;
+            binding.publish(next, observerOnAdd, observerOnUpdated, observerOnRemoved,
+                    () -> active && observers.current() == binding && isCardEnabled());
         } catch (ReflectiveOperationException | RuntimeException error) {
             ProbeLog.failure("MYDEVICES_CARD_DEGRADED source=MY_DEVICES operation=OBSERVER_UPDATE", error);
+            if (!retry || !active) return;
+            try {
+                worker.schedule(() -> {
+                    if (!active || observers.current() != binding || isCardEnabled() != (next != null)) return;
+                    if (next != null && (latestSnapshot == null || !next.equals(latestSnapshot.deviceId()))) return;
+                    publishObserverLocked(binding, next, false);
+                }, 500L, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException closed) { /* tearing down */ }
         }
     }
 

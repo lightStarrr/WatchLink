@@ -7,7 +7,9 @@ import java.util.*;
 public final class SyncWindowPlan {
     public record Window(int mask,long from,long until,String key) {
         public List<Window> split() {
-            long minimum=(mask&((1<<SyncRecord.SLEEP)|(1<<SyncRecord.ACTIVITY)))!=0?86400000L:60000L;
+            // A sleep day is one native row, even on a 25-hour DST day.
+            if ((mask & (1 << SyncRecord.SLEEP)) != 0) return List.of();
+            long minimum=(mask&(1<<SyncRecord.ACTIVITY))!=0?86400000L:60000L;
             if(until-from<=minimum)return List.of();long middle=from+(until-from)/2;
             return List.of(new Window(mask,from,middle,key+":L"),new Window(mask,middle,until,key+":R"));
         }
@@ -48,10 +50,14 @@ public final class SyncWindowPlan {
         for(int kind:new int[]{SyncRecord.ACTIVITY,SyncRecord.HEART,SyncRecord.OXYGEN,SyncRecord.STRESS,SyncRecord.HRV})if((mask&(1<<kind))!=0)
             for(int ago=7;ago>=0;ago--)add(result,1<<kind,today.minusDays(ago),today.minusDays(ago).plusDays(1),now,zone);
         if ((mask & (1 << SyncRecord.SLEEP)) != 0) {
-            LocalDate firstDay = today.minusDays(7);
             int sleep = (1 << SyncRecord.SLEEP) | (1 << SyncRecord.BREATH);
-            result.add(new Window(sleep, SleepTimeline.dayStart(firstDay, zone), now,
-                    "sleep-day:" + firstDay + ":" + today));
+            // Separate checkpoints also isolate an ambiguous revision to its owning day.
+            for (LocalDate d = today.minusDays(7); ; d = d.plusDays(1)) {
+                long from = SleepTimeline.dayStart(d, zone);
+                if (from >= now) break;
+                long until = Math.min(now, SleepTimeline.dayStart(d.plusDays(1), zone));
+                if (until > from) result.add(new Window(sleep, from, until, "sleep-start-v2:" + d));
+            }
         }
         if((mask&(1<<SyncRecord.WRIST))!=0)add(result,1<<SyncRecord.WRIST,today.minusDays(365),today.plusDays(1),now,zone);
         for(int bit:new int[]{HealthSyncConfig.WORKOUT_BIT,HealthSyncConfig.SCALE_BIT,HealthSyncConfig.ECG_BIT})if((mask&(1<<bit))!=0)

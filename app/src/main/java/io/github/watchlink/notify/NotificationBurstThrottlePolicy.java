@@ -17,6 +17,13 @@ public final class NotificationBurstThrottlePolicy {
     static final int MAX_TRACKED_PACKAGES = 128;
 
     private final LinkedHashMap<String, Long> lastVibrateByPkg = new LinkedHashMap<>();
+    private long generation;
+
+    /** Planning a replacement or a failed submission must never spend a vibration. */
+    public record Plan(boolean silence, String packageName, long windowMs, long generation) {
+        public static final Plan SKIP = new Plan(false, null, 0, 0);
+        private static final Plan MUTE = new Plan(true, null, 0, 0);
+    }
 
     public synchronized boolean shouldSilenceAndRecord(
             boolean enabled,
@@ -29,30 +36,35 @@ public final class NotificationBurstThrottlePolicy {
             boolean isBatteryAlert,
             boolean alreadySilent,
             long nowElapsedMs) {
-        if (!enabled || windowSec <= 0) {
-            return false;
-        }
-        if (packageName == null || packageName.isEmpty()) {
-            return false;
-        }
-        if (isExempt(packageName, category, wechatCall, noWechatCall, isReplay, isBatteryAlert)) {
-            return false;
-        }
-        if (alreadySilent) {
-            return false;
-        }
+        Plan plan = plan(enabled, windowSec, packageName, category, wechatCall, noWechatCall,
+                isReplay, isBatteryAlert, alreadySilent, nowElapsedMs);
+        submitted(plan, nowElapsedMs);
+        return plan.silence();
+    }
 
+    public synchronized Plan plan(
+            boolean enabled, int windowSec, String packageName, String category,
+            boolean wechatCall, boolean noWechatCall, boolean isReplay, boolean isBatteryAlert,
+            boolean alreadySilent, long nowElapsedMs) {
+        if (!enabled || windowSec <= 0 || packageName == null || packageName.isEmpty() || alreadySilent
+                || isExempt(packageName, category, wechatCall, noWechatCall, isReplay, isBatteryAlert)) {
+            return Plan.SKIP;
+        }
         long windowMs = windowSec * 1_000L;
         Long last = lastVibrateByPkg.get(packageName);
         if (last != null && nowElapsedMs >= last && (nowElapsedMs - last) < windowMs) {
-            return true;
+            return Plan.MUTE;
         }
+        return new Plan(false, packageName, windowMs, generation);
+    }
 
-        // Fixed window: record the vibrating notification timestamp and let it vibrate.
-        lastVibrateByPkg.remove(packageName);
-        lastVibrateByPkg.put(packageName, nowElapsedMs);
-        pruneIfNeededLocked(nowElapsedMs, windowMs);
-        return false;
+    public synchronized void submitted(Plan plan, long nowElapsedMs) {
+        if (plan.packageName() == null || plan.generation() != generation) return;
+        Long last = lastVibrateByPkg.get(plan.packageName());
+        if (last != null && nowElapsedMs >= last && nowElapsedMs - last < plan.windowMs()) return;
+        lastVibrateByPkg.remove(plan.packageName());
+        lastVibrateByPkg.put(plan.packageName(), nowElapsedMs);
+        pruneIfNeededLocked(nowElapsedMs, plan.windowMs());
     }
 
     public static boolean isExempt(
@@ -72,6 +84,7 @@ public final class NotificationBurstThrottlePolicy {
     }
 
     public synchronized void clear() {
+        generation++;
         lastVibrateByPkg.clear();
     }
 

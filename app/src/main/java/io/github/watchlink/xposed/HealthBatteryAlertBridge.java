@@ -23,6 +23,7 @@ import androidx.annotation.RequiresApi;
 import io.github.watchlink.BuildConfig;
 import io.github.watchlink.alarm.probe.ProbeLog;
 import io.github.watchlink.alarm.probe.TargetProfile;
+import io.github.watchlink.mydevices.MyDevicesCardCodec;
 import io.github.watchlink.notify.BatteryAlertPolicy;
 import java.lang.reflect.Method;
 import java.util.concurrent.ScheduledExecutorService;
@@ -122,9 +123,8 @@ final class HealthBatteryAlertBridge {
     /** Called on worker thread whenever HealthWatchStatusCollector publishes a watch status update. */
     void onWatchStatusObserved(HealthWatchStatusCollector.WatchStatusSnapshot snap) {
         if (!installed || snap == null) return;
-        if (!snap.connected() || snap.batteryPercent() < 0) return;
-
         BatteryAlertPolicy.WatchAlert alert = policy.onWatchSample(
+                snap.identity().cardId(),
                 snap.connected(),
                 snap.batteryPercent(),
                 snap.charging(),
@@ -199,13 +199,17 @@ final class HealthBatteryAlertBridge {
         if (symbols == null || symbols.status().fullMethod().isEmpty()) return false;
         try {
             var status = symbols.status();
+            Class<?> device = installer.target("com.huawei.health.devicemgr.business.entity.DeviceInfo");
+            Method identify = installer.method(device, "getDeviceIdentify", String.class, false);
             Method fullNotify = installer.method(installer.target(HealthBatterySymbols.MANAGER),
-                    status.fullMethod(), boolean.class, true,
-                    installer.target("com.huawei.health.devicemgr.business.entity.DeviceInfo"),
-                    installer.target(status.beanClass()));
+                    status.fullMethod(), boolean.class, true, device, installer.target(status.beanClass()));
             installer.observe("health.battery.native_full", fullNotify, (chain, result) -> {
-                if (installed && Boolean.TRUE.equals(result)) {
-                    policy.markNativeWatchFullNotified(SystemClock.elapsedRealtime());
+                if (installed && Boolean.TRUE.equals(result) && chain.getArg(0) != null) {
+                    String address = (String) identify.invoke(chain.getArg(0));
+                    if (address != null && !address.isBlank()) {
+                        policy.markNativeWatchFullNotified(MyDevicesCardCodec.syntheticDeviceId(address, null),
+                                SystemClock.elapsedRealtime());
+                    }
                 }
             });
             return true;

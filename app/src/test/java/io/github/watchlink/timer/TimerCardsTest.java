@@ -58,6 +58,35 @@ public class TimerCardsTest {
         assertEquals(NOW + 630_001, cards.nextUpdate());
     }
 
+    @Test public void reconnectRequestsFreshProgressWithoutReopeningExpiredTimers() {
+        var timer = new Countdown(1, 100, 20_000, Countdown.Phase.RUNNING, NOW + 20_000);
+        assertEquals(LiveWindowPayload.OP_CREATE, sync(0, timer).get(0).operation()); // Lost while disconnected.
+        assertTrue(sync(2_000, timer).isEmpty());
+        var tracker = new LiveWindowTracker();
+        var replay = cards.reconcile(List.of(timer), NOW + 2_000, WALL + 2_000, ZONE, true);
+        assertEquals(1, replay.size());
+        var create = tracker.onUpsert(replay.get(0), NOW + 2_000);
+        assertEquals(LiveWindowPayload.OP_CREATE, create.operation());
+        assertEquals(10, create.progress());
+        assertTrue(create.toSmartEdgeJson().contains("\"notification.live.capsuleRemind\":false"));
+        var expired = cards.reconcile(List.of(timer), NOW + 20_000, WALL + 20_000, ZONE, true);
+        assertEquals(1, expired.size());
+        assertEquals(LiveWindowPayload.OP_CLOSE, expired.get(0).operation());
+        assertTrue(cards.reconcile(List.of(timer), NOW + 20_001, WALL + 20_001, ZONE, true).isEmpty());
+    }
+
+    @Test public void reconnectReadsPausedStateWithoutWaitingForPeriodicRefresh() {
+        var tracker = new LiveWindowTracker();
+        tracker.onUpsert(sync(0, running(1, 200_000)).get(0), NOW);
+        var paused = new Countdown(1, 100, 600_000, Countdown.Phase.PAUSED, 195_000);
+        sync(5_000, paused);
+        assertTrue(sync(6_000, paused).isEmpty());
+        var replay = cards.reconcile(List.of(paused), NOW + 6_000, WALL + 6_000, ZONE, true).get(0);
+        var update = tracker.onUpsert(replay, NOW + 6_000);
+        assertEquals(LiveWindowPayload.OP_UPDATE, update.operation());
+        assertEquals("已暂停 · 剩余 03:15", update.text());
+    }
+
     @Test public void threeEarliestRunningTimersTakePrecedenceAndRemovedCardClosesBeforePromotion() {
         var paused = new Countdown(4, 100, 600_000, Countdown.Phase.PAUSED, 60_000);
         var a = running(1, 200_000); var b = running(2, 80_000); var c = running(3, 110_000);

@@ -89,6 +89,7 @@ final class HealthSleepDndBridge {
     private final HealthCooperativeReadiness readiness;
     private final SharedPreferences statePrefs;
     private final PhoneModeObserver modeObserver;
+    private final AudioFocusRelease audioFocus = new AudioFocusRelease();
 
     private volatile boolean installed;
     private volatile boolean hookReady;
@@ -154,6 +155,7 @@ final class HealthSleepDndBridge {
 
     void close() {
         installed = false;
+        audioFocus.close();
         settings.onSleepStopVideoChanged(null);
         cancelScreenOff();
         modeObserver.close();
@@ -636,9 +638,9 @@ final class HealthSleepDndBridge {
             int focus = am.requestAudioFocus(req);
             if (focus == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 dispatched = true;
-                worker.schedule(() -> {
+                audioFocus.acquired(() -> {
                     try { am.abandonAudioFocusRequest(req); } catch (RuntimeException ignored) {}
-                }, AUDIO_FOCUS_RELEASE_DELAY_MS, TimeUnit.MILLISECONDS);
+                }, release -> worker.schedule(release, AUDIO_FOCUS_RELEASE_DELAY_MS, TimeUnit.MILLISECONDS));
             }
         } catch (RuntimeException ignored) {}
         return dispatched;

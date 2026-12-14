@@ -22,14 +22,4 @@ public final class WatchLiveTextFormatter {
         String code = labeledCode(raw);
         return code.isEmpty() ? raw.trim() : code;
     }
-
-    public static String compactGameFlashback(String actionLabel, int remainingSec, String fallbackText) {
-        String label = actionLabel == null ? "" : actionLabel.trim();
-        if (remainingSec > 0) return (label.isEmpty() ? "复活" : label) + " " + remainingSec + "秒";
-        if (remainingSec == 0) {
-            if (label.isEmpty()) return "已复活";
-            return label.startsWith("已") ? label : "已" + label;
-        }
-        return fallbackText == null || fallbackText.isBlank() ? label : fallbackText.trim();
-    }
 }

@@ -20,8 +20,8 @@ public class NavigationParserTest {
         for (String pkg : new String[]{"com.autonavi.minimap", "com.baidu.BaiduMap", "com.tencent.map", "com.google.android.apps.maps"}) {
             var p = notification(pkg, "150米后右转", "进入深南大道", false, "");
             assertNotNull(p); assertEquals("NAVIGATION", p.businessKind()); assertEquals("QUEUE", p.eventType());
-            assertTrue(p.capsuleContent().contains("150米")); assertTrue(p.capsuleContent().contains("右转"));
-            assertTrue(p.capsuleContent().contains("进入深南大道"));
+            assertEquals("150米后右转", p.capsuleTitle());
+            assertEquals("进入深南大道", p.capsuleContent());
             assertNull(notification(pkg, "正在后台运行", "位置共享 前方150米右转", false, ""));
             assertNull(notification(pkg, "领券优惠", "前方150米右转", true, ""));
             assertNull(notification(pkg, "地图", "后台定位服务", false, ""));

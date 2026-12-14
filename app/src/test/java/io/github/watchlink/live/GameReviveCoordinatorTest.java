@@ -19,6 +19,25 @@ public class GameReviveCoordinatorTest {
                 LiveWindowPayload.OP_CREATE);
     }
 
+    @Test public void deferReloadOnlyWhileAnUnfiredCountdownIsStillLive() {
+        var coord = new GameReviveCoordinator();
+        var a = gameCard("a", "游戏", "复活倒计时 20秒", "20秒");
+        var b = gameCard("b", "游戏", "起飞倒计时 30秒", "30秒");
+        assertFalse(coord.hasPendingAlert(1000));
+        var first = coord.onUpsert(a, 1000, 5);
+        coord.onUpsert(b, 1000, 5);
+        assertTrue(coord.hasPendingAlert(15000));
+        assertNotNull(coord.onTimerFired(a.stableKey(), first.generation(), 16000, 5));
+        assertTrue(coord.hasPendingAlert(16001));
+        coord.onRemove(b.stableKey(), 17000, 5);
+        assertFalse(coord.hasPendingAlert(17001));
+        coord.onUpsert(b, 18000, 0);
+        assertTrue(coord.hasPendingAlert(48000));
+        assertFalse(coord.hasPendingAlert(51000));
+        coord.clear();
+        assertFalse(coord.hasPendingAlert(51001));
+    }
+
     @Test public void parsesSecondsAndCompletionPhrases() {
         assertEquals(28, GameReviveCoordinator.parseRemainingSeconds("复活 28秒"));
         assertEquals(15, GameReviveCoordinator.parseRemainingSeconds("复活倒计时 15s"));

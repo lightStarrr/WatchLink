@@ -100,6 +100,7 @@ public final class BatteryAlertPolicy {
     private boolean phoneLowNotified;
 
     // Watch state
+    private String watchId;
     private boolean watchSeeded;
     private int watchChargeThreshold = WatchLinkPrefs.DEFAULT_BATTERY_CHARGE_THRESHOLD;
     private boolean watchWasCharging;
@@ -118,6 +119,11 @@ public final class BatteryAlertPolicy {
         standardFullNotChargingSinceMs = -1L;
         genericNotChargingSinceMs = -1L;
         phoneLowNotified = false;
+        resetWatch(null);
+    }
+
+    private void resetWatch(String id) {
+        watchId = id;
         watchSeeded = false;
         watchChargeThreshold = WatchLinkPrefs.DEFAULT_BATTERY_CHARGE_THRESHOLD;
         watchWasCharging = false;
@@ -130,6 +136,11 @@ public final class BatteryAlertPolicy {
     public synchronized void markNativeWatchFullNotified(long nowElapsedMs) {
         lastNativeWatchFullElapsedMs = nowElapsedMs;
         if (watchChargeThreshold == 100) watchFullNotifiedForCharge = true;
+    }
+
+    /** Ignore delayed native notifications from a previous or secondary watch. */
+    public synchronized void markNativeWatchFullNotified(String id, long nowElapsedMs) {
+        if (id != null && id.equals(watchId)) markNativeWatchFullNotified(nowElapsedMs);
     }
 
     public static int hysteresisResetLevel(int threshold) {
@@ -234,6 +245,16 @@ public final class BatteryAlertPolicy {
      * Evaluates a watch status update against the enabled watch-full and watch-low switches.
      * Returns null when no alert should fire.
      */
+    public synchronized WatchAlert onWatchSample(
+            String id, boolean connected, int level, boolean charging, long nowElapsedMs,
+            boolean fullAlertEnabled, boolean lowAlertEnabled, int lowThreshold, int chargeThreshold) {
+        if (!connected || id == null || id.isBlank()) return null;
+        // A disconnected snapshot may still expose cached identity. Only a live route can switch it.
+        if (!id.equals(watchId)) resetWatch(id);
+        return onWatchSample(true, level, charging, nowElapsedMs,
+                fullAlertEnabled, lowAlertEnabled, lowThreshold, chargeThreshold);
+    }
+
     public synchronized WatchAlert onWatchSample(
             boolean connected,
             int level,
@@ -439,7 +460,7 @@ public final class BatteryAlertPolicy {
 
         // 3) Generic third-party / kernel charge-cap fallback: NOT_CHARGING at >= 80% sustained
         //    at session peak (never triggers on a battery-level drop such as 100% -> 99%).
-        if (status == STATUS_NOT_CHARGING
+        if (!validRegularLimit && status == STATUS_NOT_CHARGING
                 && level >= GENERIC_CAP_MIN_LEVEL
                 && level >= maxLevelInPlugSession) {
             if (genericNotChargingSinceMs < 0L) {

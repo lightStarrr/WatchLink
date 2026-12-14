@@ -173,6 +173,15 @@ public final class GameReviveCoordinator {
         return sessions.size();
     }
 
+    /** Only an unfired countdown needs the current module instance to survive a reload. */
+    public synchronized boolean hasPendingAlert(long nowElapsedMs) {
+        for (Session session : sessions.values()) {
+            if (!session.alertFired && nowElapsedMs <= session.estimatedEndElapsedMs + EDGE_CLOSE_LATE_TOLERANCE_MS)
+                return true;
+        }
+        return false;
+    }
+
     public synchronized UpsertPlan onUpsert(LiveWindowPayload payload, long nowElapsedMs, int rawLeadSec) {
         if (payload == null || !payload.isGameFlashback() || payload.operation() == LiveWindowPayload.OP_CLOSE) {
             return new UpsertPlan(null, null, 0L);
@@ -322,17 +331,17 @@ public final class GameReviveCoordinator {
         lastAlerts.put(identity, new AlertStamp(session.source, session.estimatedEndElapsedMs));
         if (lastAlerts.size() > 64) lastAlerts.remove(lastAlerts.keySet().iterator().next());
         String label = session.actionLabel;
-        String shortLine;
+        String alertTitle;
         String detailText;
         String capTitle;
         String capContent;
         if (completion || remainingSec <= 0) {
-            shortLine = "已" + label;
+            alertTitle = "已" + label;
             detailText = "起飞".equals(label) ? "准备起飞" : "已复活 准备进场";
-            capTitle = shortLine;
+            capTitle = alertTitle;
             capContent = "准备进场";
         } else {
-            shortLine = WatchLiveTextFormatter.compactGameFlashback("即将" + label, remainingSec, "");
+            alertTitle = "即将" + label + " " + remainingSec + "秒";
             detailText = "还有" + remainingSec + "秒" + label;
             capTitle = "即将" + label;
             capContent = remainingSec + "秒";
@@ -341,7 +350,7 @@ public final class GameReviveCoordinator {
                 session.stableKey,
                 session.packageName,
                 session.eventType,
-                shortLine,
+                alertTitle,
                 detailText,
                 capTitle,
                 capContent,

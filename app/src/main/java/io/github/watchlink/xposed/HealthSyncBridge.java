@@ -18,6 +18,7 @@ import io.github.watchlink.healthsync.HealthSyncControl;
 import io.github.watchlink.healthsync.HostDatabase;
 import io.github.watchlink.healthsync.HuaweiHealthReader;
 import io.github.watchlink.healthsync.SyncBatch;
+import io.github.watchlink.healthsync.SyncBinding;
 import io.github.watchlink.healthsync.SyncWindowPlan;
 import io.github.watchlink.healthsync.SyncWindowCheckpoint;
 import io.github.watchlink.healthsync.SleepTimeline;
@@ -118,7 +119,8 @@ final class HealthSyncBridge implements AutoCloseable {
                         } else status="COMMAND_NOT_AVAILABLE";
                     } catch (Throwable e) {
                         status = failure(e);
-                        if (!huawei && "sync".equals(intent.getStringExtra("command"))) saveStatus(status);
+                        if (!huawei && ("sync".equals(intent.getStringExtra("command"))
+                                || "single".equals(intent.getStringExtra("command")) && status.equals(ACCOUNT_CHANGED))) saveStatus(status);
                         if(pull) { HealthSyncTransport.fail(reply,intent.getStringExtra("nonce"),code(e)); return; }
                         ProbeLog.info("HEALTH_SYNC_PROBE_FAILED source=" + (huawei ? "HUAWEI" : "OHEALTH")
                                 + " error=" + e.getClass().getSimpleName());
@@ -180,9 +182,10 @@ final class HealthSyncBridge implements AutoCloseable {
         int windows = 0;
         try(HealthSyncSession session=HealthSyncSession.open(app)){
         writer.checkAccount();
-        io.github.watchlink.healthsync.SyncBinding.check(prefs, grant, account, session.history().source());
+        SyncBinding.check(prefs, grant, account, session.history().source());
         String prefix="history-hrv-v3:"+BuildConfig.VERSION_CODE+":"+account+":"+session.history().source()+":";
-        String cursorKey = prefix + "pending:" + mask + ":" + zone.getId();
+        // A paused queue from before sleep-day ownership could still contain a week-wide pull.
+        String cursorKey = prefix + "pending-v2:" + mask + ":" + zone.getId();
         long now = System.currentTimeMillis();
         if (!single) queue.addAll(SyncWindowPlan.loadRemaining(prefs.getString(cursorKey, ""), now));
         if (queue.isEmpty()) {
@@ -232,7 +235,8 @@ final class HealthSyncBridge implements AutoCloseable {
                     changed++;
                 } else failed++;
             }catch(Exception error){
-                String reason=code(error);if(reason.equals("OPPO_ACCOUNT_CHANGED")||reason.equals("SOURCE_ACCOUNT_CHANGED")||reason.equals("SYNC_DISABLED"))throw error;
+                String reason=code(error);
+                if (SyncBinding.accountChanged(reason) || reason.equals("SYNC_DISABLED")) throw error;
                 if(java.util.Set.of("SOURCE_WINDOW_TOO_LARGE","BATCH_TOO_LARGE","WORKOUT_WINDOW_TOO_LARGE","ECG_WINDOW_TOO_LARGE","SCALE_WINDOW_TOO_LARGE","ACTIVITY_MINUTE_LIMIT").contains(reason)) {
                     var halves=window.split();if(!halves.isEmpty()){if(historical)prefs.edit().putBoolean(key+":split",true).apply();queue.addFirst(halves.get(1));queue.addFirst(halves.get(0));continue;}
                 }
@@ -311,7 +315,7 @@ final class HealthSyncBridge implements AutoCloseable {
         String code = message != null && message.matches("[A-Z_]{3,80}") ? message : e.getClass().getSimpleName();
         String site=java.util.Arrays.stream(e.getStackTrace()).filter(f->f.getClassName().startsWith("io.github.watchlink.")).findFirst().map(Object::toString).orElse("host");
         ProbeLog.info("HEALTH_SYNC_FAILED code=" + code + " at=" + site);
-        if (java.util.Set.of("SYNC_ACCOUNT_CHANGED", "SOURCE_ACCOUNT_CHANGED", "OPPO_ACCOUNT_CHANGED").contains(code)) return ACCOUNT_CHANGED;
+        if (SyncBinding.accountChanged(code)) return ACCOUNT_CHANGED;
         return "检查失败：" + code;
     }
 

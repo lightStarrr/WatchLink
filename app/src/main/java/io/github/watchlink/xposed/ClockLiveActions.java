@@ -24,7 +24,7 @@ final class ClockLiveActions {
     interface Reader {
         ClockNovemberOccurrence capture(Object target) throws ReflectiveOperationException;
         boolean isCurrent(ClockNovemberOccurrence ring);
-        void destroyed(ClockNovemberOccurrence ring, PhoneRingWire.Event start);
+        void destroyed(ClockNovemberOccurrence ring);
         boolean stillRinging(Context app, ClockNovemberOccurrence ring) throws Exception;
     }
 
@@ -150,7 +150,7 @@ final class ClockLiveActions {
         Ring active = current;
         if (active != null && active.service == service) {
             current = null;
-            reader.destroyed(active.occurrence, active.verifiedStart);
+            reader.destroyed(active.occurrence);
         }
     }
 

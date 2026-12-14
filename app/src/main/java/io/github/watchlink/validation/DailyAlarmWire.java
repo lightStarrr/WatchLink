@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.os.SystemClock;
 import androidx.annotation.RequiresApi;
 import io.github.watchlink.BuildConfig;
+import io.github.watchlink.alarm.probe.TargetProfile;
 import java.util.UUID;
 
 /** Point-to-point messages between already-running Clock and Health hosts. Receivers verify OS sender identity. */
@@ -15,6 +16,7 @@ public final class DailyAlarmWire {
     public static final String END = PREFIX + "END";
     public static final String STATUS = PREFIX + "STATUS";
     public static final String HEALTH_READY = PREFIX + "HEALTH_READY";
+    public static final String TIMER_CARDS = PREFIX + "TIMER_CARDS";
     /** Clock OPEN interval when the watch can receive the reminder but cannot request another snooze. */
     public static final String WIRE_SNOOZE_MINUTES = "wireSnoozeMinutes";
 
@@ -46,6 +48,14 @@ public final class DailyAlarmWire {
     @RequiresApi(34)
     public static void send(Context sender, Intent message) {
         sender.sendBroadcast(message, null, BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle());
+    }
+
+    /** Reconnect asks an already-running Clock for progress only. HEALTH_READY can also retry a ring. */
+    @RequiresApi(34)
+    public static void requestTimerCards(Context sender) {
+        send(sender, route(TIMER_CARDS, TargetProfile.CLOCK.packageName)
+                .putExtra("at", System.currentTimeMillis())
+                .putExtra("elapsed", SystemClock.elapsedRealtime()));
     }
 
     private DailyAlarmWire() {}

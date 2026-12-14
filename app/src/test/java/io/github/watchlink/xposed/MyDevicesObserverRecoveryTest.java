@@ -79,6 +79,42 @@ public class MyDevicesObserverRecoveryTest {
         assertNotNull(hot.register(old));
     }
 
+    public static class CardEvents {
+        final java.util.List<String> events = new java.util.ArrayList<>();
+        boolean failRemove;
+        public void add(String id) { events.add("add " + id); }
+        public void update(String id) { events.add("update " + id); }
+        public void remove(String id, boolean permanent, String pkg) {
+            assertFalse(permanent);
+            assertEquals(BuildConfig.APPLICATION_ID, pkg);
+            if (failRemove) throw new IllegalStateException();
+            events.add("remove " + id);
+        }
+    }
+
+    @Test public void switchingWatchRetiresOldIdBeforeAddAndKeepsFailedRemovalRetryable() throws Exception {
+        var events = new CardEvents();
+        var slot = new MyDevicesBridge.ObserverSlot(false);
+        var binding = slot.register(events);
+        var add = CardEvents.class.getMethod("add", String.class);
+        var update = CardEvents.class.getMethod("update", String.class);
+        var remove = CardEvents.class.getMethod("remove", String.class, boolean.class, String.class);
+        java.util.function.BooleanSupplier current = () -> slot.current() == binding;
+        binding.publish("A", add, update, remove, current);
+        binding.publish("A", add, update, remove, current);
+        events.failRemove = true;
+        assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> binding.publish("B", add, update, remove, current));
+        assertEquals("A", binding.announcedId);
+        events.failRemove = false;
+        binding.publish("B", add, update, remove, current);
+        binding.publish(null, add, update, remove, current);
+        slot.remove();
+        binding.publish("C", add, update, remove, current);
+        assertNull(binding.announcedId);
+        assertEquals(java.util.List.of("add A", "update A", "remove A", "add B", "remove B"), events.events);
+    }
+
     private static final String CORE = "Lcom/heytap/mydevices/core/";
     private static final String PORTS = "Lcom/oplus/mydevices/domain/ports/";
     private static final String STRING = "Ljava/lang/String;";

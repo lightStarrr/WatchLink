@@ -34,8 +34,8 @@ public final class NavigationText {
                 && (METERS.matcher(text).find() || ROAD.matcher(text).find() || text.contains("导航")));
     }
 
-    /** Keep a distance only when it introduces the maneuver in this instruction. */
-    public static String capsule(String title, String text) {
+    /** Isolate the next maneuver for refresh thresholds only. Display both source fields in full. */
+    static String maneuverForThrottle(String title, String text) {
         boolean titleAction = hasAction(title)
                 && !(hasAction(text) && METERS.matcher(text).find() && !METERS.matcher(title).find());
         String line = titleAction ? title : text;
