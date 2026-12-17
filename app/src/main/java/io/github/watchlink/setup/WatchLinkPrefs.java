@@ -16,6 +16,7 @@ public final class WatchLinkPrefs {
     public static final String KEY_CALENDAR_ENABLED = "calendar_reminder_enabled";
     public static final String KEY_WIFI_AUTO_SYNC_ENABLED = "wifi_auto_sync_enabled";
     public static final String KEY_LIVE_WINDOW_ENABLED = "live_window_enabled";
+    public static final String KEY_INDEPENDENT_DELIVERY = "independent_delivery_enabled";
     public static final String KEY_GAME_FLASHBACK_ENABLED = "game_flashback_enabled";
     public static final String KEY_GAME_FLASHBACK_LEAD_SEC = "game_flashback_lead_sec";
     public static final String KEY_NOTIFY_MUTE_DND_ENABLED = "notify_mute_dnd_enabled";

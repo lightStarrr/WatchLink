@@ -573,6 +573,27 @@ internal object WatchLinkController {
         }
     }
 
+    fun setIndependentDeliveryEnabled(enabled: Boolean) {
+        if (!ui.canToggleIndependentDelivery || enabled && !ui.effectiveLiveWindowEnabled) return
+        val key = WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY
+        ++switchRevision
+        ui = ui.copy(liveWindowSaving = true, pendingToggles = ui.pendingToggles + (key to enabled), message = null)
+        scope.launch {
+            try {
+                val saved = suspendCancellableCoroutine { continuation ->
+                    ModuleScope.writeRemoteIndependentDeliveryEnabled(enabled) { ok ->
+                        if (continuation.isActive) continuation.resume(ok)
+                    }
+                }
+                val scopeNow = withContext(Dispatchers.IO) { ModuleScope.inspect() }
+                ui = ui.copy(scope = scopeNow,
+                    message = if (saved) null else "未能保存配送流体云设置，请检查 LSPosed 连接。")
+            } finally {
+                ui = ui.copy(liveWindowSaving = false, pendingToggles = ui.pendingToggles - key)
+            }
+        }
+    }
+
     fun setNotifyRemovalSyncEnabled(enabled: Boolean) {
         if (ui.notifyRemovalSyncSaving) return
         val key = WatchLinkPrefs.KEY_NOTIFY_REMOVAL_SYNC_ENABLED

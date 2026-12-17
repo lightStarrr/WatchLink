@@ -8,13 +8,22 @@ public final class PhoneRingWire {
     public static final long MAX_AGE = 15_000L;
 
     public record Event(String key, boolean ringing, long at, long elapsed,
-                        int snoozeMinutes, int wireSnoozeMinutes) {
+                        int snoozeMinutes, int wireSnoozeMinutes, boolean forwardOnly) {
         public Event {
             if (key == null || !key.matches("[0-9a-f]{64}") || at <= 0 || elapsed < 0
+                    || (forwardOnly && (!ringing || snoozeMinutes != 0 || wireSnoozeMinutes != 0))
                     || (snoozeMinutes != 0 && !validSnooze(snoozeMinutes))
                     || (wireSnoozeMinutes != snoozeMinutes
                         && (!ringing || snoozeMinutes != 0 || !validSnooze(wireSnoozeMinutes))))
                 throw new IllegalArgumentException("PHONE_OCCURRENCE_INVALID");
+        }
+
+        public Event(String key, boolean ringing, long at, long elapsed, int snoozeMinutes, int wireSnoozeMinutes) {
+            this(key, ringing, at, elapsed, snoozeMinutes, wireSnoozeMinutes, false);
+        }
+
+        public static Event reminderOnly(String key, long at, long elapsed) {
+            return new Event(key, true, at, elapsed, 0, 0, true);
         }
 
         public Event(String key, boolean ringing, long at, long elapsed, int snoozeMinutes) {
@@ -31,7 +40,7 @@ public final class PhoneRingWire {
         }
 
         public boolean allowsAction(String action) {
-            return ringing && ("DISMISS".equals(action) || ("SNOOZE".equals(action) && snoozeMinutes > 0));
+            return ringing && !forwardOnly && ("DISMISS".equals(action) || ("SNOOZE".equals(action) && snoozeMinutes > 0));
         }
 
         @Override public String toString() { return ringing ? "ClockRing" : "ClockEnd"; }

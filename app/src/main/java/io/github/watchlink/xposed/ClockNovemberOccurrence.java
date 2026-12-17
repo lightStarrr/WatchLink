@@ -16,7 +16,7 @@ final class ClockNovemberOccurrence {
 
     boolean matches(long scheduleId, long parentId, String nativeUuid) {
         return schedule > 0 && parent > 0 && scheduleId == schedule && parentId == parent
-                && uuid != null && uuid.equals(nativeUuid);
+                && java.util.Objects.equals(uuid, nativeUuid);
     }
 
     String key() throws Exception {
@@ -34,7 +34,7 @@ final class ClockNovemberOccurrence {
     }
 
     boolean actionableRow(ClockInventory.Schedule row) {
-        return ringing(row) && row.state == 0;
+        return ringing(row) && row.state == 0 && !row.snoozeMissing;
     }
 
     boolean terminal(boolean dismissed, ClockInventory.Schedule row, long actionTime) {

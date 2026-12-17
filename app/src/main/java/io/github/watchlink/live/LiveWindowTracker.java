@@ -122,9 +122,13 @@ public final class LiveWindowTracker {
     }
 
     public synchronized List<LiveWindowPayload> closePackage(String packageName) {
+        return closeMatching(card -> card.packageName().equals(packageName));
+    }
+
+    public synchronized List<LiveWindowPayload> closeMatching(java.util.function.Predicate<LiveWindowPayload> revoke) {
         List<LiveWindowPayload> closures = new ArrayList<>();
         active.values().removeIf(entry -> {
-            if (!entry.payload.packageName().equals(packageName)) return false;
+            if (!revoke.test(entry.payload)) return false;
             closures.add(entry.payload.withOperation(LiveWindowPayload.OP_CLOSE));
             return true;
         });

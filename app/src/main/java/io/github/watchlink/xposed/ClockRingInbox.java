@@ -1,6 +1,5 @@
 package io.github.watchlink.xposed;
 
-import io.github.watchlink.validation.PhoneRingWire;
 import java.util.function.Consumer;
 
 /** One in-process native start, retained across asynchronous adapter installation. */
@@ -34,13 +33,13 @@ final class ClockRingInbox<S, I> {
         if (closed) return;
         if (listener != null) throw new IllegalStateException("Clock listener already attached");
         listener = target;
-        if (latest != null && !PhoneRingWire.fresh(latest.at(), latest.elapsed(), wall, elapsed)) latest = null;
+        if (latest != null && !DailyOpenTime.clockFresh(latest.at(), latest.elapsed(), wall, elapsed)) latest = null;
         if (ready && latest != null) listener.accept(latest);
     }
 
     synchronized boolean isCurrent(Entry<S, I> entry) { return !closed && ready && entry != null && latest == entry; }
     synchronized boolean busy(long wall, long elapsed) {
-        return !closed && latest != null && PhoneRingWire.fresh(latest.at(), latest.elapsed(), wall, elapsed);
+        return !closed && latest != null && DailyOpenTime.clockFresh(latest.at(), latest.elapsed(), wall, elapsed);
     }
     synchronized void close() { closed = true; latest = null; listener = null; }
 }

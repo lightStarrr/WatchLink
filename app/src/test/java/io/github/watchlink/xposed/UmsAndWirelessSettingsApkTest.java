@@ -52,6 +52,7 @@ public class UmsAndWirelessSettingsApkTest {
             require(proto, "getValue()Lcom/google/protobuf/ByteString;", false);
         }
         require(classes.get(client), "getData()Ljava/lang/String;", false);
+        require(classes.get(client), "getCompress()" + value + "model/UIDataClientProto$DataCompress;", false);
         require(classes.get(ui), "getData()Lcom/google/protobuf/ByteString;", false);
 
         Set<String> decision = new HashSet<>();

@@ -17,18 +17,10 @@ import io.github.watchlink.live.LiveRefreshScheduler;
 import io.github.watchlink.live.LiveWindowWire;
 import io.github.watchlink.live.LiveRefreshWire;
 import io.github.watchlink.live.PantanalFluidParser;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.zip.GZIPInputStream;
-import java.util.zip.InflaterInputStream;
 
 /**
  * Channel B Fluid Cloud observer inside com.oplus.pantanal.ums (ColorOS Pantanal UMS).
@@ -42,7 +34,6 @@ final class UmsFluidBridge {
     private static final Uri DECISION_SYSUI_URI =
             Uri.parse("content://com.oplus.pantanal.ums.decision/systemui/services");
     private static final String DECISION_KEY_PREFIX = "ums:";
-    private static final int MAX_PROTO_BYTES = 65_536;
     private static final long DEBOUNCE_SYNC_MS = 280L;
 
     private final Context app;
@@ -194,7 +185,7 @@ final class UmsFluidBridge {
                 if (!installed || !anyLiveFeatureEnabled()) return;
                 Object cardIdObj = chain.getArg(0);
                 Object rawArg = chain.getArg(1);
-                if (cardIdObj == null || !(rawArg instanceof byte[] bytes) || bytes.length == 0 || bytes.length > MAX_PROTO_BYTES) {
+                if (cardIdObj == null || !(rawArg instanceof byte[] bytes) || bytes.length == 0 || bytes.length > UmsPushDecoder.MAX_BYTES) {
                     return;
                 }
                 int cardType = callInt(cardIdObj, "getCardType", -1);
@@ -325,45 +316,49 @@ final class UmsFluidBridge {
                     retained, scan.complete() && settings.isLiveWindowEnabled());
             return;
         }
-        for (String key : sourcesState.takeRetired()) closeCapturedKey(key);
         for (LiveWindowPayload p : scan.payloads()) {
             if (!isPayloadEnabled(p)) continue;
             LiveWindowPayload outbound = tracker.onUpsert(p, now);
             if (outbound != null) sendToHealth(outbound, false);
         }
+        // Add the decision alias before retiring its push so Health keeps the same order open.
+        for (String key : sourcesState.takeRetired()) closeCapturedKey(key);
         for (LiveWindowPayload close : tracker.reconcilePrefix(DECISION_KEY_PREFIX, scan.retained(), scan.complete()))
             sendToHealth(close, true);
         for (LiveWindowPayload close : tracker.reconcilePrefix(LiveWindowPayload.GAME_FLASHBACK_KEY_PREFIX + DECISION_KEY_PREFIX,
                 scan.retained(), scan.complete())) sendToHealth(close, true);
+        long expiryDelay = sourcesState.nextOrderExpiryDelay(SystemClock.elapsedRealtime());
+        if (expiryDelay >= 0) scheduleDecisionSync(expiryDelay, false);
         pendingUpdates.schedule();
     }
 
     private void handlePushOnWorker(int cardType, String widgetCode, byte[] raw) {
         if (!installed || !anyLiveFeatureEnabled()) return;
-        DecodedProto decoded = decodeUiBytes(raw);
-        if (decoded == null || decoded.json == null || decoded.json.isEmpty()) return;
+        // A push invalidates the decision even when this UI template cannot be decoded or classified.
+        scheduleDecisionSync(DEBOUNCE_SYNC_MS);
+        UmsPushDecoder.Data decoded = UmsPushDecoder.decode(raw, parseClientProto, parseUiProto);
+        if (decoded == null) return;
 
         PantanalFluidParser.Capture capture = PantanalFluidParser.capturePushData(
-                cardType, decoded.cardId, widgetCode, decoded.layoutName, decoded.cardName,
-                decoded.json, "", "");
+                cardType, decoded.cardId(), widgetCode, decoded.layoutName(), decoded.cardName(),
+                decoded.json(), "", "");
         if (capture.excluded()) {
             closeCapturedKey(capture.stableKey());
-            for (String key : sourcesState.remove(new UmsSourceState.Selector(cardType, widgetCode), SystemClock.elapsedRealtime())) closeCapturedKey(key);
-            scheduleDecisionSync(DEBOUNCE_SYNC_MS);
+            for (String key : sourcesState.remove(new UmsSourceState.Selector(cardType, widgetCode),
+                    capture.stableKey(), SystemClock.elapsedRealtime())) closeCapturedKey(key);
             return;
         }
         LiveWindowPayload parsed = capture.payload();
         if (!isPayloadEnabled(parsed)) return;
         parsed = parsed.withObservation(SystemClock.elapsedRealtime());
         parsed = sourcesState.push(new UmsSourceState.Selector(cardType, widgetCode), parsed, SystemClock.elapsedRealtime());
-        if (parsed == null) { scheduleDecisionSync(DEBOUNCE_SYNC_MS); return; }
-        for (String key : sourcesState.takeRetired()) closeCapturedKey(key);
+        if (parsed == null) return;
         LiveWindowPayload outbound = tracker.onUpsert(parsed, SystemClock.elapsedRealtime());
         if (outbound != null) {
             sendToHealth(outbound, false);
         }
+        for (String key : sourcesState.takeRetired()) closeCapturedKey(key);
         pendingUpdates.schedule();
-        scheduleDecisionSync(DEBOUNCE_SYNC_MS);
         if (pushVisibilityCheck != null) pushVisibilityCheck.cancel(false);
         pushVisibilityCheck = worker.schedule(() -> {
             pushVisibilityCheck = null;
@@ -385,86 +380,6 @@ final class UmsFluidBridge {
         } catch (RuntimeException err) {
             ProbeLog.failure("UMS_LIVE_FORWARD", err);
         }
-    }
-
-    private record DecodedProto(int cardId, String cardName, String layoutName, String json) {}
-
-    private DecodedProto decodeUiBytes(byte[] raw) {
-        DecodedProto res = tryDecodeProto(parseClientProto, raw);
-        if (res != null) return res;
-        res = tryDecodeProto(parseUiProto, raw);
-        if (res != null) return res;
-        String plain = decodeMaybeCompressed(raw);
-        return plain != null && plain.trim().startsWith("{") ? new DecodedProto(-1, "", "", plain) : null;
-    }
-
-    private DecodedProto tryDecodeProto(Method parseMethod, byte[] raw) {
-        if (parseMethod == null || raw == null || raw.length == 0) return null;
-        try {
-            Object proto = parseMethod.invoke(null, (Object) raw);
-            if (proto == null) return null;
-            int cardId = callInt(proto, "getCardId", -1);
-            String name = callStr(proto, "getName");
-            String layout = callStr(proto, "getLayoutName");
-            String data = extractProtoData(proto);
-            if (data == null || data.isEmpty()) data = extractProtoBytes(proto, "getValue");
-            if (data == null || data.isEmpty()) return null;
-            return new DecodedProto(cardId, name, layout, data);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static String extractProtoData(Object proto) {
-        try {
-            Method m = proto.getClass().getMethod("getData");
-            Object v = m.invoke(proto);
-            if (v instanceof String s) return s;
-            if (v != null) {
-                byte[] bytes = (byte[]) v.getClass().getMethod("toByteArray").invoke(v);
-                return decodeMaybeCompressed(bytes);
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private static String extractProtoBytes(Object proto, String getter) {
-        try {
-            Method m = proto.getClass().getMethod(getter);
-            Object v = m.invoke(proto);
-            if (v == null) return null;
-            byte[] bytes = (byte[]) v.getClass().getMethod("toByteArray").invoke(v);
-            return decodeMaybeCompressed(bytes);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private static String decodeMaybeCompressed(byte[] bytes) {
-        if (bytes == null || bytes.length == 0) return "";
-        try {
-            if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B) {
-                try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
-                    return new String(readLimited(in, MAX_PROTO_BYTES), StandardCharsets.UTF_8);
-                }
-            }
-            if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0x78) {
-                try (InflaterInputStream in = new InflaterInputStream(new ByteArrayInputStream(bytes))) {
-                    return new String(readLimited(in, MAX_PROTO_BYTES), StandardCharsets.UTF_8);
-                }
-            }
-        } catch (Throwable ignored) {}
-        return new String(bytes, 0, Math.min(bytes.length, MAX_PROTO_BYTES), StandardCharsets.UTF_8);
-    }
-
-    private static byte[] readLimited(InputStream in, int maxBytes) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[1024];
-        int n;
-        while ((n = in.read(buf)) > 0 && out.size() < maxBytes) {
-            out.write(buf, 0, Math.min(n, maxBytes - out.size()));
-        }
-        return out.toByteArray();
     }
 
     private static int colIndex(Cursor c, String... names) {

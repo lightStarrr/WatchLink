@@ -174,12 +174,15 @@ public class ClockSymbolResolverTest {
                 @Override public Editor putLong(String k, long v) { staged.put(k, v); return this; }
                 @Override public Editor putFloat(String k, float v) { return this; }
                 @Override public Editor putBoolean(String k, boolean v) { return this; }
-                @Override public Editor remove(String k) { staged.remove(k); return this; }
+                @Override public Editor remove(String k) { staged.put(k, null); return this; }
                 @Override public Editor clear() { cleared = true; staged.clear(); return this; }
                 @Override public boolean commit() { apply(); return true; }
                 @Override public void apply() {
                     if (cleared) data.clear();
-                    data.putAll(staged);
+                    staged.forEach((key, value) -> {
+                        if (value == null) data.remove(key);
+                        else data.put(key, value);
+                    });
                 }
             };
         }

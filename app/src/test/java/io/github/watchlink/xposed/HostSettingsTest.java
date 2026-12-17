@@ -51,6 +51,37 @@ public class HostSettingsTest {
         }
     }
 
+    @Test public void independentDeliveryRequiresExplicitRemoteOptInAndRevokesOnClear() {
+        var remote = new MemoryPrefs();
+        var local = new MemoryPrefs();
+        String key = WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY;
+        local.edit().putBoolean(key, true).apply();
+        var phone = new HostSettings(remote, local);
+        var changes = new java.util.ArrayList<Boolean>();
+        phone.onIndependentDeliveryChanged(changes::add);
+        remote.edit().putBoolean(WatchLinkPrefs.KEY_LIVE_WINDOW_ENABLED, true).apply();
+        assertFalse(phone.isIndependentDeliveryEnabled());
+        assertFalse(new HostSettings(null, local).isIndependentDeliveryEnabled());
+        assertTrue(changes.isEmpty());
+        remote.edit().putBoolean(key, true).apply();
+        assertTrue(phone.isIndependentDeliveryEnabled());
+        var restarted = new HostSettings(remote, new MemoryPrefs());
+        assertTrue(restarted.isIndependentDeliveryEnabled());
+        restarted.close();
+        remote.edit().putBoolean(key, false).apply();
+        assertFalse(phone.isIndependentDeliveryEnabled());
+        assertTrue(phone.isLiveWindowEnabled());
+        remote.edit().putBoolean(key, true).apply();
+        remote.edit().clear().apply();
+        for (var listener : new HashSet<>(remote.listeners)) listener.onSharedPreferenceChanged(remote, null);
+        assertFalse(phone.isIndependentDeliveryEnabled());
+        assertEquals(java.util.List.of(true, false, true, false), changes);
+        remote.edit().putString(key, "true").apply();
+        assertFalse(phone.isIndependentDeliveryEnabled());
+        phone.close();
+        assertTrue(remote.listeners.isEmpty());
+    }
+
     @Test public void notificationRemovalDefaultsOffAndUpdatesBothHosts() {
         MemoryPrefs remote = new MemoryPrefs();
         MemoryPrefs local = new MemoryPrefs();

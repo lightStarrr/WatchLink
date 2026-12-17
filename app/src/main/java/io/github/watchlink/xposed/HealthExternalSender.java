@@ -28,7 +28,7 @@ final class HealthExternalSender {
     private final Context app;
     private final DirectChannel direct;
 
-    private record DirectChannel(
+    record DirectChannel(
             Method managerFactory,
             Method sendDeviceData,
             Method queryDeviceCapability,
@@ -40,7 +40,8 @@ final class HealthExternalSender {
             Method setDataLen,
             Method setIdentify) {
 
-        void send(Context app, String deviceMac, int serviceId, int commandId, byte[] payload)
+        void send(Context app, String deviceMac, int serviceId, int commandId, byte[] payload,
+                  Runnable beforeDirectFallback)
                 throws ReflectiveOperationException {
             Object manager = managerFactory.invoke(null, app);
             if (manager == null) throw new IllegalStateException("Health device manager null");
@@ -50,6 +51,8 @@ final class HealthExternalSender {
             setDataContent.invoke(command, (Object) payload);
             setDataLen.invoke(command, payload.length);
             setIdentify.invoke(command, deviceMac);
+            // Setup failures are safe to retry. Once inside the SDK, even an exception may follow a send.
+            if (beforeDirectFallback != null) beforeDirectFallback.run();
             sendDeviceData.invoke(manager, command);
         }
 
@@ -88,7 +91,7 @@ final class HealthExternalSender {
     boolean sendDeviceCommand(String deviceMac, int serviceId, int commandId, byte[] payload) {
         if (direct == null || deviceMac == null || deviceMac.isEmpty() || payload == null) return false;
         try {
-            direct.send(app, deviceMac, serviceId, commandId, payload);
+            direct.send(app, deviceMac, serviceId, commandId, payload, null);
             return true;
         } catch (Exception | LinkageError error) {
             ProbeLog.failure("HEALTH_DISPATCH_FAILED", error);
@@ -196,8 +199,7 @@ final class HealthExternalSender {
             return new Dispatch(false, primaryError.equals("BACKGROUND_RESTRICTED") ? "BG_RESTRICTED" : primaryError, primaryError);
         }
         try {
-            if (beforeDirectFallback != null) beforeDirectFallback.run();
-            direct.send(app, deviceMac, 8, commandId, payload);
+            direct.send(app, deviceMac, 8, commandId, payload, beforeDirectFallback);
             ProbeLog.info("HEALTH_DISPATCH_FALLBACK_DIRECT mode=DIRECT_SDK");
             return new Dispatch(true, "DIRECT_SDK", "");
         } catch (Exception | LinkageError fallbackError) {

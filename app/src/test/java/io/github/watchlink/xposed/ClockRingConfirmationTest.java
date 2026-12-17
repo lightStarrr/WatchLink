@@ -48,8 +48,8 @@ public class ClockRingConfirmationTest {
         AtomicInteger attempts = new AtomicInteger(), expired = new AtomicInteger();
         retry.start(1000, 500, () -> true, () -> { attempts.incrementAndGet(); return false; },
                 error -> expired.incrementAndGet());
-        time.advance(20000);
-        assertEquals(30, attempts.get());
+        time.advance(30000);
+        assertEquals(38, attempts.get());
         assertEquals(1, expired.get());
         assertTrue(time.jobs.isEmpty());
     }
@@ -106,8 +106,26 @@ public class ClockRingConfirmationTest {
         AtomicInteger attempts = new AtomicInteger(), expired = new AtomicInteger();
         inbox.attach(ring -> retry.start(ring.at(), ring.elapsed(), () -> inbox.isCurrent(ring),
                 () -> { attempts.incrementAndGet(); return false; }, error -> expired.incrementAndGet()), 13000, 12500);
-        time.advance(20000);
-        assertEquals(6, attempts.get());
+        time.advance(30000);
+        assertEquals(14, attempts.get());
         assertEquals(1, expired.get());
+    }
+
+    @Test public void coldCaptureCanRecoverAfterFifteenSecondsOnlyWhileStillCurrent() {
+        for (boolean stopped : new boolean[]{true, false}) {
+            Time time = new Time();
+            var inbox = new ClockRingInbox<Object, Object>();
+            var entry = inbox.begin(new Object(), new Object(), 1000, 500);
+            inbox.complete(entry);
+            time.advance(18000);
+            var retry = time.create(Runnable::run);
+            AtomicInteger attempts = new AtomicInteger();
+            inbox.attach(ring -> retry.start(ring.at(), ring.elapsed(), () -> inbox.isCurrent(ring),
+                    () -> attempts.incrementAndGet() == 2, error -> fail()), 19000, 18500);
+            if (stopped) inbox.invalidate(entry.service());
+            time.advance(31000);
+            assertEquals(stopped ? 1 : 2, attempts.get());
+            assertTrue(time.jobs.isEmpty());
+        }
     }
 }

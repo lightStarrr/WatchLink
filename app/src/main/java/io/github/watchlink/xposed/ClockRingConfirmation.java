@@ -46,17 +46,19 @@ final class ClockRingConfirmation {
         }
         void run() {
             if (!live()) return;
-            if (!PhoneRingWire.fresh(at, start, wall.getAsLong(), elapsed.getAsLong())) { expire(); return; }
+            if (!DailyOpenTime.clockFresh(at, start, wall.getAsLong(), elapsed.getAsLong())) { expire(); return; }
             try { if (check.confirm()) return; }
             catch (Exception failure) { lastFailure = failure; }
             retry();
         }
         void retry() {
             if (!live()) return;
-            long left = Math.min(at + PhoneRingWire.MAX_AGE - wall.getAsLong(),
-                    start + PhoneRingWire.MAX_AGE - elapsed.getAsLong());
-            if (left <= 0) { expire(); return; }
-            delay.post(this::enqueue, Math.min(INTERVAL, left));
+            long now = wall.getAsLong(), monotonic = elapsed.getAsLong();
+            if (!DailyOpenTime.clockFresh(at, start, now, monotonic)) { expire(); return; }
+            long age = Math.max(now - at, monotonic - start);
+            // A stable snapshot reads the provider twice. Back off for prolonged cold starts.
+            long interval = age < PhoneRingWire.MAX_AGE ? INTERVAL : AlarmDeliveryRetry.INTERVAL;
+            delay.post(this::enqueue, Math.min(interval, DailyOpenTime.CLOCK_WINDOW - age));
         }
         void expire() { if (live()) expired.accept(lastFailure); }
     }

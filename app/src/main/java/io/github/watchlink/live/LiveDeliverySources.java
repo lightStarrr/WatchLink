@@ -83,6 +83,18 @@ public final class LiveDeliverySources {
     }
 
     public List<LiveWindowPayload> remove(String key) { return removeMatching(a -> a.key.equals(key)); }
+    /** Forget a revoked display even when an older, still authorized alias exists.
+     * Only a fresh source observation may select a replacement. */
+    public void forgetRevoked(Predicate<LiveWindowPayload> revoked) {
+        for (Group group : groups.values()) {
+            if (group.last != null && revoked.test(group.last)) {
+                group.last = null;
+                group.stage = 0;
+                group.awaitingFresh = true;
+            }
+        }
+        removeMatching(a -> revoked.test(a.payload));
+    }
     public List<LiveWindowPayload> reconcile(String prefix, Set<String> present, boolean complete) {
         return complete ? removeMatching(a -> a.key.startsWith(prefix) && !present.contains(a.key)) : List.of();
     }

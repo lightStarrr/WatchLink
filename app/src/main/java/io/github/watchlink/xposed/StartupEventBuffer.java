@@ -36,6 +36,11 @@ final class StartupEventBuffer<K, V> {
         }
         pending.replaceAll((key, p) -> new Pending<>(null, p.at, p.elapsed, p.terminal));
     }
+    /** An END can arrive between handing an OPEN to the worker and that worker running it. */
+    synchronized boolean terminated(K key) {
+        Pending<V> latest = pending.get(key);
+        return latest != null && latest.terminal;
+    }
     synchronized boolean pending(long wall, long elapsed) {
         return !closed && pending.values().stream().anyMatch(p -> p.value != null && wall >= p.at && wall - p.at < age
                 && elapsed >= p.elapsed && elapsed - p.elapsed < age);

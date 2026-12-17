@@ -221,6 +221,8 @@ final class HealthLiveWindowBridge {
         iconSync = new HealthLiveIconSync(app, worker, installer, symbols);
         iconSync.enabled(settings.isLiveWindowEnabled());
 
+        settings.onIndependentDeliveryChanged(enabled ->
+                worker.execute(() -> onIndependentDeliveryChanged(Boolean.TRUE.equals(enabled))));
         settings.onLiveWindowChanged(enabled -> worker.execute(() -> {
             if (iconSync != null) iconSync.enabled(Boolean.TRUE.equals(enabled));
             syncDaemonFromSettings(Boolean.TRUE.equals(enabled), settings.isGameFlashbackEnabled(),
@@ -328,10 +330,10 @@ final class HealthLiveWindowBridge {
 
     private void requestSourceRefresh() {
         if (!installed || !settings.isLiveWindowEnabled() || Boolean.FALSE.equals(watchConnected)) return;
-        if (refreshFuture != null && !refreshFuture.isDone()) return;
-        refreshRound = 0;
         refreshWaiting.add(LiveWindowPayload.SOURCE_DAEMON);
         refreshWaiting.add(LiveWindowPayload.SOURCE_UMS);
+        if (refreshFuture != null && !refreshFuture.isDone()) return;
+        refreshRound = 0;
         refreshFuture = worker.schedule(this::refreshSources, 500L, TimeUnit.MILLISECONDS);
     }
 
@@ -374,7 +376,12 @@ final class HealthLiveWindowBridge {
         if (snapshot.complete()) refreshWaiting.remove(source);
         Set<String> present = new HashSet<>(snapshot.retained());
         present.addAll(session.changedKeys());
-        for (LiveWindowPayload payload : snapshot.payloads()) present.add(payload.stableKey());
+        // Count parsed cards before policy checks and deduplication, across all pages.
+        int deliveryCount = 0;
+        for (LiveWindowPayload payload : snapshot.payloads()) {
+            present.add(payload.stableKey());
+            if (LiveDeliverySources.eligible(payload)) deliveryCount++;
+        }
         if (snapshot.complete()) observationOrder.snapshot(source, present, session.started());
         String prefix = LiveWindowPayload.SOURCE_UMS.equals(source) ? "ums:" : "daemon:";
         for (LiveWindowPayload close : tracker.reconcilePrefix(prefix, present, snapshot.complete())) dispatchCard(close);
@@ -392,7 +399,7 @@ final class HealthLiveWindowBridge {
         pendingUpdates.schedule();
         activeDeliveryRefresh.update();
         ProbeLog.info("HEALTH_LIVE_SNAPSHOT source=" + source + " complete=" + snapshot.complete()
-                + " count=" + snapshot.payloads().size());
+                + " count=" + snapshot.payloads().size() + " delivery_count=" + deliveryCount);
     }
 
     private static boolean reliableCard(LiveWindowPayload p) {
@@ -436,9 +443,17 @@ final class HealthLiveWindowBridge {
         if (!recoverCards(target, now)) { scheduleDelivery(); return; }
         for (LiveWindowDelivery.Attempt attempt : delivery.due(now)) {
             if (attempt.payload().operation() != LiveWindowPayload.OP_CLOSE
-                    && (!settings.isLiveWindowEnabled() || liveAccess == null || !liveAccess.allows(attempt.payload()))) {
+                    && (!settings.isLiveWindowEnabled() || !accessAllowed(attempt.payload()))) {
                 tracker.onRemove(attempt.key());
                 delivery.offer(attempt.payload().withOperation(LiveWindowPayload.OP_CLOSE), now);
+                continue;
+            }
+            // A queued retry or throttled update can outlive the original quiet-mode check.
+            // Hold it until a fresh observation. Removals must still get through.
+            if (attempt.payload().operation() != LiveWindowPayload.OP_CLOSE
+                    && LiveWindowPayload.SOURCE_UMS.equals(attempt.payload().source())
+                    && heldForQuiet(attempt.payload())) {
+                delivery.requireConfirmation(attempt.key());
                 continue;
             }
             var identity = io.github.watchlink.live.LiveCardJournal.Card.of(target, attempt.payload());
@@ -454,6 +469,7 @@ final class HealthLiveWindowBridge {
             lastSource = attempt.payload().source();
             lastResult = submitted ? "SUBMITTED" : "PENDING_RETRY";
             ProbeLog.info("HEALTH_LIVE_SUBMISSION source=" + lastSource
+                    + " live_event=" + attempt.payload().eventType()
                     + " live_op=" + LiveWindowPayload.opName(attempt.payload().operation())
                     + " result=" + lastResult + " mode=" + mode);
         }
@@ -539,6 +555,7 @@ final class HealthLiveWindowBridge {
         if (refreshFuture != null) refreshFuture.cancel(false);
         observationOrder.clear(); delivery.clear(); pickupSources.clear(); deliverySources.clear(); taskSources.clear(); refreshSessions.clear(); refreshWaiting.clear();
         settings.onLiveWindowChanged(null);
+        settings.onIndependentDeliveryChanged(null);
         settings.onGameFlashbackChanged(null);
         settings.onGameFlashbackLeadSecChanged(null);
         settings.onNotifyMuteDndChanged(null);
@@ -670,11 +687,57 @@ final class HealthLiveWindowBridge {
         }
     }
 
+    private void onIndependentDeliveryChanged(boolean enabled) {
+        if (!installed || !settings.isLiveWindowEnabled()) return;
+        if (!enabled) {
+            // Only re-check affected packages once on this worker, including the displayed
+            // card when the latest capture is still throttled or the watch disconnected.
+            record Publisher(String pkg, String origin) {}
+            Map<Publisher, Boolean> decisions = new HashMap<>();
+            java.util.function.Predicate<LiveWindowPayload> revoked = p -> HealthLiveAccess.independentCandidate(p)
+                    && decisions.computeIfAbsent(new Publisher(p.packageName(), p.originPackage()),
+                            ignored -> liveAccess == null || liveAccess.evaluate(p) != HealthLiveAccess.Decision.ALLOWED);
+            deliverySources.forgetRevoked(revoked);
+            for (LiveWindowPayload close : tracker.closeMatching(revoked)) dispatchCard(close);
+            pendingUpdates.schedule();
+            activeDeliveryRefresh.update();
+        }
+        requestSourceRefresh();
+    }
+
+    private HealthLiveAccess.Decision decision(LiveWindowPayload card) {
+        return liveAccess == null ? HealthLiveAccess.Decision.ACCESS_UNAVAILABLE
+                : liveAccess.evaluate(card, LiveWindowPayload.SOURCE_UMS.equals(card.source())
+                        && settings.isIndependentDeliveryEnabled());
+    }
+
+    private boolean accessAllowed(LiveWindowPayload card) {
+        HealthLiveAccess.Decision result = decision(card);
+        if (result == HealthLiveAccess.Decision.ALLOWED) return true;
+        logLiveSkip(card, result.name());
+        return false;
+    }
+
+    private boolean heldForQuiet(LiveWindowPayload card) {
+        if (!quietMode.getAsBoolean()) return false;
+        logLiveSkip(card, "QUIET");
+        return true;
+    }
+
+    private void logLiveSkip(LiveWindowPayload card, String reason) {
+        lastResult = reason;
+        lastSource = card.source();
+        lastDispatchMode = "NONE";
+        // Fixed categories allow ProbeLog to fold repeats across orders for two minutes.
+        ProbeLog.info("HEALTH_LIVE_SKIPPED source=" + card.source()
+                + " live_event=" + card.eventType() + " reason=" + reason);
+    }
+
     private record LiveAdmission(io.github.watchlink.live.LiveCardJournal.Card identity, boolean added) {}
     private LiveAdmission prepareNotificationAdmission(LiveWindowPayload p) {
-        if (!installed || !settings.isLiveWindowEnabled() || quietMode.getAsBoolean() || p.isGameFlashback()
+        if (!installed || !settings.isLiveWindowEnabled() || heldForQuiet(p) || p.isGameFlashback()
                 || p.operation() == LiveWindowPayload.OP_CLOSE || !observationOrder.isCurrent(p)) return null;
-        if (liveAccess == null || !liveAccess.allows(p)) return null;
+        if (!accessAllowed(p)) return null;
         String support = readWatchSupport();
         if ("WATCH_DISCONNECTED".equals(support) || "UNSUPPORTED".equals(support)) return null;
         pumpDelivery(); // Establish target routing before accepting ownership of this notification.
@@ -696,15 +759,18 @@ final class HealthLiveWindowBridge {
 
     private void handleIncomingLocked(LiveWindowPayload incoming) {
         if (incoming.operation() != LiveWindowPayload.OP_CLOSE && !incoming.isGameFlashback()
-                && "UMS".equals(incoming.source()) && quietMode.getAsBoolean()) return;
+                && "UMS".equals(incoming.source()) && heldForQuiet(incoming)) return;
         if (!observationOrder.accept(incoming)) return;
-        if (incoming.operation() != LiveWindowPayload.OP_CLOSE && reliableCard(incoming)
-                && (liveAccess == null || !liveAccess.allows(incoming))) {
-            // Revoke only this source. Its last close must still be delivered.
-            incoming = incoming.withOperation(LiveWindowPayload.OP_CLOSE);
-        }
         try {
-            handleSourceIncomingLocked(incoming);
+            var result = incoming.operation() != LiveWindowPayload.OP_CLOSE && reliableCard(incoming)
+                    ? decision(incoming) : HealthLiveAccess.Decision.ALLOWED;
+            if (result == HealthLiveAccess.Decision.ALLOWED) {
+                handleSourceIncomingLocked(incoming);
+            } else {
+                // A synthetic close must not hide the rejection from the diagnostics screen.
+                handleSourceIncomingLocked(incoming.withOperation(LiveWindowPayload.OP_CLOSE));
+                logLiveSkip(incoming, result.name());
+            }
         } finally {
             activeDeliveryRefresh.update();
         }
@@ -1069,7 +1135,8 @@ final class HealthLiveWindowBridge {
     private String dispatchCard(LiveWindowPayload card) {
         if (reliableCard(card)) {
             if (!delivery.offer(card, SystemClock.elapsedRealtime())) {
-                ProbeLog.info("HEALTH_LIVE_SUBMISSION source=" + card.source() + " result=CAPACITY");
+                ProbeLog.info("HEALTH_LIVE_SUBMISSION source=" + card.source()
+                        + " live_event=" + card.eventType() + " result=CAPACITY");
                 if (card.operation() == LiveWindowPayload.OP_CREATE) tracker.onRemove(card.stableKey());
                 return "FAILED";
             }

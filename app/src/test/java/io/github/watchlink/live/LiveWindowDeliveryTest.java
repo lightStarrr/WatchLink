@@ -5,6 +5,21 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class LiveWindowDeliveryTest {
+    @Test public void quietHoldBetweenFailureAndRetryRequiresNewConfirmationButNeverBlocksClose() {
+        var d = new LiveWindowDelivery();
+        var p = card("ums:1", "配送中");
+        d.offer(p, 0);
+        d.complete(next(d, 0), false, 0);
+        d.requireConfirmation(next(d, 1000).key());
+        assertEquals(-1, d.nextDelay(5000));
+        assertTrue(d.due(5000).isEmpty());
+        d.confirm(p, 5500);
+        assertEquals(LiveWindowPayload.OP_CREATE, next(d, 5500).payload().operation());
+        d.requireConfirmation(p.stableKey());
+        d.offer(p.withOperation(LiveWindowPayload.OP_CLOSE), 6000);
+        assertEquals(LiveWindowPayload.OP_CLOSE, next(d, 6000).payload().operation());
+    }
+
     private static LiveWindowPayload card(String key, String text) {
         return new LiveWindowPayload("UMS", key, "example.app", "配送", text, "配送", text, "DELIVERY", -1, 0);
     }

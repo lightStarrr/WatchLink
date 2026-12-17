@@ -66,6 +66,20 @@ public class StartupEventBufferTest {
         assertEquals(List.of("END", "OPEN"), seen);
     }
 
+    @Test public void terminalCanCancelAnOpenAlreadyQueuedOnTheWorker() {
+        var buffer = new StartupEventBuffer<String, String>(4, 15000);
+        var queued = new ArrayList<Runnable>();
+        var seen = new ArrayList<String>();
+        buffer.attach((key, value) -> queued.add(() -> {
+            if (value.equals("END") || !buffer.terminated(key)) seen.add(value);
+        }), 1000, 500);
+        buffer.put("run", "OPEN", 1000, 500);
+        buffer.put("run", "END", 1001, 501, true);
+        buffer.put("other", "OPEN", 1002, 502);
+        queued.forEach(Runnable::run);
+        assertEquals(List.of("END", "OPEN"), seen);
+    }
+
     @Test public void originalFreshnessIsCheckedOnBothClocks() {
         for (long[] clocks : new long[][]{{16000, 501}, {1001, 15500}, {999, 501}, {1001, 499}}) {
             var buffer = new StartupEventBuffer<String, String>(4, 15000);

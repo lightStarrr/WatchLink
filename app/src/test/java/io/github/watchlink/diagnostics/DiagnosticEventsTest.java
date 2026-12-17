@@ -5,6 +5,51 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public final class DiagnosticEventsTest {
+    @Test public void ringBindingIncludesOnlyAnEnumeratedReason() {
+        for (String code : new String[]{"VERIFIED", "IMPORTED_ID", "SHARED_ID", "FIRST_COUNT", "LEGACY_TIME",
+                "MIRRORED_STATE", "INSTANCE_CHANGED", "PARENT_MISMATCH", "SCHEDULE_MISMATCH", "TIME_MISMATCH",
+                "COUNT_MISMATCH", "STATE_MISMATCH"}) {
+            for (String name : new String[]{"CLOCK_RING_WAIT", "CLOCK_RING_BOUND"}) {
+                String safe = name + " binding=" + code;
+                assertEquals(safe, DiagnosticEvents.event(safe + " uuid=private binding=private label=private"));
+            }
+            assertEquals("MODULE_LOADED", DiagnosticEvents.event("MODULE_LOADED binding=" + code));
+        }
+        assertEquals("CLOCK_RING_FORWARD_END", DiagnosticEvents.event("CLOCK_RING_FORWARD_END key=private"));
+    }
+
+    @Test public void healthAlarmDiagnosticsKeepKnownRepliesAndWatchStatesWithoutIdentity() {
+        for (String kind : new String[]{"SENT", "SENT_DIRECT", "WATCH_UNAVAILABLE", "BUSY",
+                "BACKGROUND_RESTRICTED", "FAILED", "DISABLED", "DENIED"}) {
+            String safe = "DAILY_HEALTH_" + kind + " source=CLOCK";
+            assertEquals(safe, DiagnosticEvents.event(safe + " run=private reminder=123 title=private"));
+        }
+        assertNull(DiagnosticEvents.event("DAILY_HEALTH_PRIVATE source=CLOCK"));
+        for (String state : new String[]{"WATCH_DISCONNECTED", "READY_SUPPORTED_ON", "READY_SUPPORTED_UNSET",
+                "READY_SUPPORTED_OFF", "READY_UNSUPPORTED", "READY_UNKNOWN", "READY_DEVICE_MISMATCH", "UNKNOWN"}) {
+            String safe = "DAILY_HEALTH_WATCH_CHECK source=CLOCK result=" + state;
+            assertEquals(safe, DiagnosticEvents.event(safe + " device=private mac=private result=READY_PRIVATE"));
+        }
+    }
+
+    @Test public void clockRetryCountersAreBoundedAndLimitedToDeliveryAndReadyEvents() {
+        for (String name : new String[]{"DAILY_CLOCK_HEALTH_READY", "DAILY_CLOCK_DELIVERY"}) {
+            for (String fields : new String[]{"age_ms=0 attempts=0", "age_ms=14999 attempts=8",
+                    "age_ms=99999 attempts=99"}) {
+                String safe = name + " result=HEALTH_UNANSWERED " + fields;
+                assertEquals(safe, DiagnosticEvents.event(safe + " label=private run=private result=private"));
+                assertEquals("1700000000000 " + safe, DiagnosticEvents.read(
+                        "1700000000000 " + safe + " id=private attempts=100").getFirst());
+            }
+            assertEquals(name, DiagnosticEvents.event(name + " age_ms=100000 attempts=100 age_ms=-1 attempts=-1"
+                    + " age_ms=01 attempts=00 age_ms=2s attempts=2.5 age_ms= attempts= age_ms=+3 attempts=+4"));
+        }
+        for (String name : new String[]{"DAILY_CLOCK_STATUS", "DAILY_CLOCK_OPEN_SENT",
+                "DAILY_HEALTH_WATCH_CHECK", "DAILY_HEALTH_SENT", "MODULE_LOADED"}) {
+            assertEquals(name, DiagnosticEvents.event(name + " age_ms=1234 attempts=2"));
+        }
+    }
+
     @Test public void notificationRemovalStagesIdentifyDingTalkWithoutExportingNotificationIdentity() {
         for (String event : new String[]{"HEALTH_NOTIFY_REMOVAL_CAPTURED", "HEALTH_NOTIFY_REMOVAL_SOURCE_REMOVED",
                 "HEALTH_NOTIFY_REMOVAL_SUBMITTED"}) {
@@ -59,8 +104,32 @@ public final class DiagnosticEventsTest {
                 DiagnosticEvents.event("HEALTH_LIVE_DELIVERY_SOURCE source=UMS result=FALLBACK_RETIRED text=secret"));
         assertEquals("HEALTH_LIVE_SUBMISSION source=UMS result=SUBMITTED",
                 DiagnosticEvents.event("HEALTH_LIVE_SUBMISSION source=UMS result=SUBMITTED key=order123"));
-        assertEquals("HEALTH_LIVE_SNAPSHOT source=UMS complete=true",
-                DiagnosticEvents.event("HEALTH_LIVE_SNAPSHOT source=UMS complete=true count=2 title=private"));
+        assertEquals("HEALTH_LIVE_SNAPSHOT source=UMS complete=true count=2 delivery_count=1",
+                DiagnosticEvents.event("HEALTH_LIVE_SNAPSHOT source=UMS complete=true count=2 delivery_count=1 title=private"));
+    }
+
+    @Test public void liveSnapshotCountsAreBoundedAndSpecificToSnapshots() {
+        String event = "HEALTH_LIVE_SNAPSHOT source=DAEMON complete=true";
+        for (int count = 0; count <= 128; count++) {
+            String safe = event + " count=" + count + " delivery_count=" + count;
+            assertEquals(safe, DiagnosticEvents.event(safe));
+            assertEquals("1700000000000 " + safe,
+                    DiagnosticEvents.read("1700000000000 " + safe + " orderId=private").getFirst());
+        }
+        for (String invalid : new String[]{"129", "200", "-1", "01", "+1", "2.5", "1234567890", "secret", ""}) {
+            assertEquals(event, DiagnosticEvents.event(event + " count=" + invalid + " delivery_count=" + invalid));
+        }
+        assertEquals("HEALTH_LIVE_SUBMISSION", DiagnosticEvents.event("HEALTH_LIVE_SUBMISSION count=2 delivery_count=1"));
+    }
+
+    @Test public void liveSkipReasonsRevealNoApplicationOrOrderIdentity() {
+        for (String reason : new String[]{"MASTER_DENIED", "APP_DENIED", "ORIGIN_DENIED", "ACCESS_UNAVAILABLE", "QUIET"}) {
+            String safe = "HEALTH_LIVE_SKIPPED source=DAEMON live_event=DELIVERY reason=" + reason;
+            assertEquals(safe, DiagnosticEvents.event(safe + " pkg=private origin=private orderId=private text=private"));
+            assertEquals(safe + " repeated=7 window=120s",
+                    DiagnosticEvents.event(safe + " reason=private repeated=7 window=120s"));
+            assertEquals("HEALTH_LIVE_SNAPSHOT", DiagnosticEvents.event("HEALTH_LIVE_SNAPSHOT reason=" + reason));
+        }
     }
     @Test public void allowlistsOnlyStructuredMetadataAndStripsUnknownFields() {
         assertEquals("CLOCK_LIVE_ACTION operation=SNOOZE result=VERIFIED", DiagnosticEvents.event(

@@ -56,12 +56,14 @@ public class ClockRingInboxTest {
         assertFalse(inbox.isCurrent(old));
     }
 
-    @Test public void expiredCaptureIsNotGivenANewFifteenSecondWindow() {
+    @Test public void expiredCaptureIsNotGivenANewRecoveryWindow() {
         var inbox = new ClockRingInbox<Object, Object>();
         var ring = inbox.begin(new Object(), new Object(), 1000, 500);
         inbox.complete(ring);
         var seen = new ArrayList<ClockRingInbox.Entry<Object, Object>>();
-        inbox.attach(seen::add, 16000, 15500);
+        assertTrue(inbox.busy(30999, 30499));
+        assertFalse(inbox.busy(31000, 30500));
+        inbox.attach(seen::add, 31000, 30500);
         assertTrue(seen.isEmpty());
         assertFalse(inbox.isCurrent(ring));
     }

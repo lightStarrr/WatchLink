@@ -52,10 +52,10 @@ public class CountdownReminderTest {
 
     @Test public void restartedHealthCannotReopenEvenWhenTheFirstReceiptWasLost() {
         var prefs = new ClockSymbolResolverTest.MemoryPrefs();
-        assertTrue(TimerDispatchHistory.claim(prefs, "original", 500));
-        assertTrue(TimerDispatchHistory.claim(prefs, "another", 510));
-        assertFalse(TimerDispatchHistory.claim(prefs, "original", 520));
-        assertFalse(TimerDispatchHistory.claim(prefs, "original", 90_500));
+        assertEquals(ReminderDispatchHistory.Claim.RESERVED, ReminderDispatchHistory.claim(prefs, "original", 500));
+        assertEquals(ReminderDispatchHistory.Claim.RESERVED, ReminderDispatchHistory.claim(prefs, "another", 510));
+        assertEquals(ReminderDispatchHistory.Claim.DUPLICATE, ReminderDispatchHistory.claim(prefs, "original", 520));
+        assertEquals(ReminderDispatchHistory.Claim.DUPLICATE, ReminderDispatchHistory.claim(prefs, "original", 90_500));
     }
 
     @Test public void timerAndAlarmCannotClaimEachOthersActionsOrEnd() {

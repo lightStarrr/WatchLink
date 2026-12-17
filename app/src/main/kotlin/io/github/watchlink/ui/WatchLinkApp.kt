@@ -240,6 +240,13 @@ internal data class WatchLinkUiState(
     val canToggleLiveWindow: Boolean
         get() = canWriteHealth
 
+    val effectiveIndependentDelivery: Boolean
+        get() = toggle(WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY)
+
+    val canToggleIndependentDelivery: Boolean
+        get() = scope?.remotePrefsSupported() == true && !liveWindowSaving &&
+            (effectiveLiveWindowEnabled || effectiveIndependentDelivery)
+
     val effectiveGameFlashbackEnabled: Boolean
         get() = toggle(WatchLinkPrefs.KEY_GAME_FLASHBACK_ENABLED)
 
@@ -470,6 +477,7 @@ internal fun WatchLinkScreen(
     onCalendarEnable: (Boolean) -> Unit,
     onTimerOption: (String, Boolean) -> Unit,
     onLiveWindowEnable: (Boolean) -> Unit,
+    onIndependentDeliveryEnable: (Boolean) -> Unit,
     onGameFlashbackEnable: (Boolean) -> Unit,
     onGameFlashbackLeadSec: (Int) -> Unit,
     onPurificationSwitches: (List<String>, Boolean) -> Unit,
@@ -593,6 +601,7 @@ internal fun WatchLinkScreen(
                             WatchLinkPage.LIVE -> livePage(
                                 state = state,
                                 onLiveWindowEnable = onLiveWindowEnable,
+                                onIndependentDeliveryEnable = onIndependentDeliveryEnable,
                                 onGameFlashbackEnable = onGameFlashbackEnable,
                                 onGameFlashbackLeadSec = onGameFlashbackLeadSec,
                                 onRequestUmsScope = onRequestUmsScope,
@@ -870,6 +879,7 @@ private fun CalendarReminderCard(
 private fun LazyListScope.livePage(
     state: WatchLinkUiState,
     onLiveWindowEnable: (Boolean) -> Unit,
+    onIndependentDeliveryEnable: (Boolean) -> Unit,
     onGameFlashbackEnable: (Boolean) -> Unit,
     onGameFlashbackLeadSec: (Int) -> Unit,
     onRequestUmsScope: () -> Unit,
@@ -885,8 +895,16 @@ private fun LazyListScope.livePage(
     val liveSummary = when {
         !state.canToggleLiveWindow -> "请先启用模块或打开运动健康"
         needsUmsScope -> "需授权「智慧服务」以读取流体云"
-        else -> "保留流体云原文，静默同步取餐、配送、打车、导航、行程、影票和排号。请在华为运动健康允许对应应用通知"
+        else -> "保留流体云原文，静默同步取餐、配送、打车、导航、行程、影票和排号。默认需在华为运动健康允许对应应用通知"
     }
+    val deliverySummary = when {
+        scope?.remotePrefsSupported() != true -> "需连接 LSPosed 远程配置才能更改"
+        !liveEnabled -> "实况窗同步已暂停，重新开启后按此设置同步配送进度"
+        else -> "仅同步智慧服务的外卖和快递配送进度，无需开启对应应用的普通通知。仍需开启华为运动健康的通知总开关"
+    }
+    val health = state.healthHost
+    val lastSkip = if (health?.reachable() == true && liveSkipReason(health.liveLastResult()) != null)
+        liveResultSimple(health.liveLastResult(), health.liveLastSource()) else ""
     val gameSummary = when {
         !state.canToggleGameFlashback -> "请先启用模块或打开运动健康"
         else -> "同步游戏复活与起飞倒计时，游戏前台时自动提醒"
@@ -895,7 +913,17 @@ private fun LazyListScope.livePage(
     item("live-regular-title") { SectionTitle("流体云与实况通知") }
     item("live-regular-card") {
         Card(Modifier.fillMaxWidth()) {
-            SwitchRow("同步流体云与实况通知", liveSummary, liveEnabled, state.canToggleLiveWindow, onLiveWindowEnable)
+            SwitchRow("同步流体云与实况通知", liveSummary, liveEnabled,
+                state.canToggleLiveWindow && !state.liveWindowSaving, onLiveWindowEnable)
+            ExpandableSection(visible = liveEnabled || state.effectiveIndependentDelivery) {
+                HorizontalDivider()
+                SwitchRow("独立同步配送流体云", deliverySummary, state.effectiveIndependentDelivery,
+                    state.canToggleIndependentDelivery, onIndependentDeliveryEnable)
+            }
+            if (liveEnabled && lastSkip.isNotEmpty()) {
+                HorizontalDivider()
+                BasicComponent(title = "最近一次未同步", summary = lastSkip)
+            }
             ExpandableSection(visible = needsUmsScope) {
                 HorizontalDivider()
                 if (scope?.requestPending() == true) {
@@ -2518,6 +2546,15 @@ private fun liveSupportSimple(health: HealthHostControl.Reply?): String = when {
     }
 }
 
+private fun liveSkipReason(result: String?): String? = when (result) {
+    "MASTER_DENIED" -> "请检查华为运动健康的通知总开关"
+    "APP_DENIED" -> "对应应用未通过通知检查。请在华为运动健康允许该应用通知"
+    "ORIGIN_DENIED" -> "发布通知的应用未通过检查。请在华为运动健康允许该来源的通知"
+    "ACCESS_UNAVAILABLE" -> "未能读取华为运动健康的通知设置"
+    "QUIET" -> "已按当前静音策略暂停同步"
+    else -> null
+}
+
 private fun liveResultSimple(result: String?, source: String?): String {
     val src = when (source) {
         "UMS" -> "流体云"
@@ -2526,7 +2563,7 @@ private fun liveResultSimple(result: String?, source: String?): String {
         "TEST" -> "实况测试"
         else -> ""
     }
-    val msg = when (result) {
+    val msg = liveSkipReason(result) ?: when (result) {
         "OPENED" -> "已提交实况窗"
         "SUBMITTED" -> "已提交实况窗状态（未确认手表展示）"
         "PENDING_RETRY" -> "实况窗状态待重试或重连恢复"
@@ -2542,14 +2579,18 @@ private fun liveResultSimple(result: String?, source: String?): String {
     return if (msg.isEmpty()) "" else if (src.isEmpty()) msg else "$src · $msg"
 }
 
-private fun liveDiagnosticsText(health: HealthHostControl.Reply?): String {
+internal fun liveDiagnosticsText(health: HealthHostControl.Reply?): String {
     if (health == null || !health.reachable()) return "待运动健康上线"
     val cap = liveSupportSimple(health)
     val last = liveResultSimple(health.liveLastResult(), health.liveLastSource())
-    val mode = dispatchModeText(health.liveDispatchMode())
     return buildString {
         append(cap).append(" · 活跃 ").append(health.liveActiveCount()).append(" 条")
-        if (last.isNotEmpty()) append("\n最近：").append(last).append("（").append(mode).append("）")
+        if (last.isNotEmpty()) {
+            append("\n最近记录为 ").append(last)
+            if (liveSkipReason(health.liveLastResult()) == null && health.liveDispatchMode() != "NONE") {
+                append("（").append(dispatchModeText(health.liveDispatchMode())).append("）")
+            }
+        }
     }
 }
 
@@ -2851,7 +2892,7 @@ private fun testStateSummary(state: String, mode: String, actionSource: String):
     "SENT" -> "已提交至运动健康原生服务，等待手表响铃…"
     "SENT_DIRECT" -> "已通过 SDK 直发提交，等待手表响铃…"
     "SERVICE_RECEIVED" -> "运动健康已受理，等待手表显示…"
-    "OUTBOUND" -> "已下发到手表，请在表端点击「停止」或「延后」。"
+    "OUTBOUND" -> "运动健康已调用发送接口，手表响铃后请点击「停止」或「延后」。"
     "SNOOZE" -> "测试成功：收到「延后」（${actionSourceText(actionSource)} · ${dispatchModeText(mode)}）。"
     "DISMISS" -> "测试成功：收到「停止」（${actionSourceText(actionSource)} · ${dispatchModeText(mode)}）。"
     "CLOSED" -> "本轮测试已结束（${dispatchModeText(mode)}）。"
@@ -2867,7 +2908,7 @@ private fun deliverySummarySimple(status: String, subject: String): String = whe
     "SENT", "SENT_DIRECT", "SERVICE_RECEIVED" -> "运动健康已受理，等待确认发出。"
     "DISPATCH_UNCONFIRMED", "DELIVERY_UNCONFIRMED" -> "尚未确认闹钟指令发出，请检查手表连接及诊断日志。"
     "ENDED" -> "本次闹钟同步已结束。"
-    "OUTBOUND" -> "已确认${subject}指令发出。"
+    "OUTBOUND" -> "运动健康已调用${subject}发送接口，手表是否收到尚未确认。"
     "ENDED_BEFORE_OPEN" -> "送达手表前，${subject}已结束。"
     "DISABLED" -> "当时同步开关关闭，未推送。"
     "WATCH_UNAVAILABLE" -> "响铃时手表未连接或不支持协同。"

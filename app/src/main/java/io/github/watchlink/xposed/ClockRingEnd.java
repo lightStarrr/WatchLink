@@ -11,7 +11,7 @@ final class ClockRingEnd {
     private final ClockRingConfirmation.Delay delay;
     private volatile boolean closed;
     private ClockNovemberOccurrence bound;
-    private String key;
+    private PhoneRingWire.Event start;
 
     ClockRingEnd(Executor worker, ClockRingConfirmation.Delay delay) {
         this.worker = worker;
@@ -28,10 +28,12 @@ final class ClockRingEnd {
 
     void bind(ClockNovemberOccurrence ring, PhoneRingWire.Event start) {
         bound = ring;
-        key = start.key();
+        this.start = start;
     }
 
     boolean owns(ClockNovemberOccurrence ring) { return ring != null && bound == ring; }
+
+    PhoneRingWire.Event startFor(ClockNovemberOccurrence ring) { return owns(ring) ? start : null; }
 
     PhoneRingWire.Event verifiedStop(ClockNovemberOccurrence ring, long at, long elapsed, Readback readback) {
         if (!owns(ring)) return null;
@@ -51,9 +53,9 @@ final class ClockRingEnd {
 
     PhoneRingWire.Event take(ClockNovemberOccurrence ring, long at, long elapsed) {
         if (!owns(ring)) return null;
-        var end = new PhoneRingWire.Event(key, false, at, elapsed, 0);
+        var end = new PhoneRingWire.Event(start.key(), false, at, elapsed, 0);
         bound = null;
-        key = null;
+        start = null;
         return end;
     }
 

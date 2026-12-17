@@ -6,6 +6,7 @@ import io.github.watchlink.setup.ModuleScope
 import io.github.watchlink.setup.SettingsSnapshot
 import io.github.watchlink.setup.WatchLinkPrefs
 import io.github.watchlink.validation.ClockHostControl
+import io.github.watchlink.validation.HealthHostControl
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,6 +18,7 @@ class ToggleStateTest {
         WatchLinkPrefs.KEY_TIMER_RESTART to { it.effectiveTimerRestart },
         WatchLinkPrefs.KEY_CALENDAR_ENABLED to { it.effectiveCalendarEnabled },
         WatchLinkPrefs.KEY_LIVE_WINDOW_ENABLED to { it.effectiveLiveWindowEnabled },
+        WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY to { it.effectiveIndependentDelivery },
         WatchLinkPrefs.KEY_GAME_FLASHBACK_ENABLED to { it.effectiveGameFlashbackEnabled },
         WatchLinkPrefs.KEY_NOTIFY_MUTE_DND_ENABLED to { it.effectiveNotifyMuteDndEnabled },
         WatchLinkPrefs.KEY_NOTIFY_SILENT_PUSH_ENABLED to { it.effectiveNotifySilentPushEnabled },
@@ -77,6 +79,38 @@ class ToggleStateTest {
         val cleared = disconnected.copy(scope = view(SettingsSnapshot.read(emptyMap<String, Boolean>())))
             .retainingConfirmedToggles()
         for ((key, checked) in toggles) assertFalse(key, checked(cleared))
+    }
+
+    @Test fun independentDeliveryCanBeRevokedEvenWhenTheLiveWindowIsOff() {
+        val live = SettingsSnapshot.read(mapOf(WatchLinkPrefs.KEY_LIVE_WINDOW_ENABLED to true))
+        val state = WatchLinkUiState(scope = view(live))
+        assertFalse(state.effectiveIndependentDelivery)
+        assertTrue(state.canToggleIndependentDelivery)
+        assertFalse(state.copy(liveWindowSaving = true).canToggleIndependentDelivery)
+        assertFalse(state.copy(scope = view(live, false)).canToggleIndependentDelivery)
+        val paused = state.copy(scope = view(SettingsSnapshot.read(
+            mapOf(WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY to true))))
+        assertFalse(paused.effectiveLiveWindowEnabled)
+        assertTrue(paused.canToggleIndependentDelivery)
+        assertFalse(state.copy(scope = view(SettingsSnapshot.UNKNOWN)).canToggleIndependentDelivery)
+    }
+
+    @Test fun liveDiagnosticsKeepSkipReasonsWithoutAttributingThePreviousDispatch() {
+        for ((reason, hint) in mapOf(
+            "MASTER_DENIED" to "通知总开关", "APP_DENIED" to "对应应用", "ORIGIN_DENIED" to "发布通知",
+            "ACCESS_UNAVAILABLE" to "未能读取", "QUIET" to "静音", "SUBMITTED" to "已提交",
+            "PENDING_RETRY" to "重试",
+        )) {
+            val reply = HealthHostControl.Reply(
+                true, true, false, true, true, true, "CACHE",
+                "READY_SUPPORTED_ON", "NONE", "NONE", "IDLE", "NONE", "NONE",
+                false, "UNKNOWN", false, 0, "NONE", "NONE", 0L,
+                true, "SUPPORTED_LIVE_LEVEL", 0, reason, "UMS", "START_SERVICE", "IDLE",
+            )
+            val text = liveDiagnosticsText(reply)
+            assertTrue(reason, text.contains("流体云") && text.contains(hint))
+            if (reason != "SUBMITTED" && reason != "PENDING_RETRY") assertFalse(text.contains("原生服务自启"))
+        }
     }
 
     @Test fun hostFallbackSurvivesTimeoutButNeverOverridesConfirmedRemoteSettings() {

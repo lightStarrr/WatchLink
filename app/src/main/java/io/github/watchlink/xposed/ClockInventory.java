@@ -3,7 +3,6 @@ package io.github.watchlink.xposed;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
-import io.github.watchlink.alarm.probe.NativeUuid;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -16,8 +15,7 @@ import java.util.Set;
 
 /** Worker-only live Clock row/schedule snapshots for occurrence binding and terminal readback. */
 final class ClockInventory {
-    static final Uri ALARMS = Uri.parse("content://com.coloros.alarmclock.alarmclock/alarm");
-    static final Uri SCHEDULES = Uri.parse("content://com.coloros.alarmclock.alarmclock/schedules");
+    static Uri alarms() { return Uri.parse("content://com.coloros.alarmclock.alarmclock/alarm"); }
 
     static final class Row {
         long id;
@@ -28,22 +26,24 @@ final class ClockInventory {
     static final class Schedule {
         long id, parent, time;
         int state, snoozeCount;
+        boolean snoozeMissing;
+        long calendarTime;
         String hash;
     }
 
     final Map<Long, Row> rows = new HashMap<>();
     final Map<Long, Schedule> schedules = new HashMap<>();
 
-    static ClockInventory readLive(Context context) throws Exception {
+    static ClockInventory readLive(Context context, long legacySchedule) throws Exception {
         ClockInventory result = new ClockInventory();
         String[] parents = {"_id", "uuid", "snoozeTime"};
-        try (Cursor cursor = context.getContentResolver().query(ALARMS, parents, null, null, null)) {
+        try (Cursor cursor = context.getContentResolver().query(alarms(), parents, null, null, null)) {
             if (cursor == null || cursor.getCount() > 450) throw new IllegalStateException("PHONE_INVENTORY_LIMIT");
             int uuid = cursor.getColumnIndexOrThrow("uuid");
             while (cursor.moveToNext()) {
                 Row row = new Row();
                 row.id = liveInteger(cursor, "_id");
-                row.token = cursor.isNull(uuid) ? null : NativeUuid.digest(cursor.getString(uuid));
+                row.token = ClockRingBinding.parentToken(cursor.isNull(uuid) ? null : cursor.getString(uuid));
                 long minutes = liveInteger(cursor, "snoozeTime");
                 row.snooze = minutes >= 5 && minutes <= 30 && minutes % 5 == 0 ? (int) minutes : 0;
                 row.full = hash(cursor);
@@ -51,8 +51,12 @@ final class ClockInventory {
                     throw new IllegalStateException("PHONE_DUPLICATE_ROW");
             }
         }
-        String[] schedules = {"_id", "alarm_id", "alarmtime", "alarm_state", "snooze_time"};
-        try (Cursor cursor = context.getContentResolver().query(SCHEDULES, schedules, null, null, null)) {
+        String[] schedules = legacySchedule > 0
+                ? new String[]{"_id", "alarm_id", "alarmtime", "alarm_state", "snooze_time",
+                        "year", "month", "day", "hour", "minutes"}
+                : new String[]{"_id", "alarm_id", "alarmtime", "alarm_state", "snooze_time"};
+        Uri uri = Uri.parse("content://com.coloros.alarmclock.alarmclock/schedules");
+        try (Cursor cursor = context.getContentResolver().query(uri, schedules, null, null, null)) {
             if (cursor == null || cursor.getCount() > 1024) throw new IllegalStateException("PHONE_SCHEDULE_LIMIT");
             int snoozes = cursor.getColumnIndexOrThrow("snooze_time");
             while (cursor.moveToNext()) {
@@ -61,7 +65,16 @@ final class ClockInventory {
                 row.parent = liveInteger(cursor, "alarm_id");
                 row.time = liveInteger(cursor, "alarmtime");
                 row.state = Math.toIntExact(liveInteger(cursor, "alarm_state"));
-                row.snoozeCount = cursor.isNull(snoozes) ? -1 : Math.toIntExact(liveInteger(cursor, "snooze_time"));
+                // The native Clock cursor reads a nullable snooze_time as an int. Keep
+                // the null bit so the first ring can be forwarded without granting control.
+                row.snoozeMissing = cursor.isNull(snoozes);
+                row.snoozeCount = row.snoozeMissing ? 0 : Math.toIntExact(liveInteger(cursor, "snooze_time"));
+                if (row.id == legacySchedule && row.time == 0) {
+                    row.calendarTime = ClockRingBinding.calendarTime(
+                            Math.toIntExact(liveInteger(cursor, "year")), Math.toIntExact(liveInteger(cursor, "month")),
+                            Math.toIntExact(liveInteger(cursor, "day")), Math.toIntExact(liveInteger(cursor, "hour")),
+                            Math.toIntExact(liveInteger(cursor, "minutes")));
+                }
                 row.hash = hash(cursor);
                 if (row.id <= 0 || !result.rows.containsKey(row.parent) || result.schedules.put(row.id, row) != null)
                     throw new IllegalStateException("PHONE_INVALID_SCHEDULE");

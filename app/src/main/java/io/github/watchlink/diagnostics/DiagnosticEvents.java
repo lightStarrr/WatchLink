@@ -4,11 +4,24 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.regex.Pattern;
 
-/** Only fixed event names and enumerated fields can enter a diagnostic export. */
+/** Only fixed event names, enumerated fields and bounded counters can enter a diagnostic export. */
 final class DiagnosticEvents {
     static final int LIMIT = 120;
     static final int MAX_TEXT = LIMIT * 232;
+    private static final Pattern CLOCK_RETRY_FIELD =
+            Pattern.compile("age_ms=(?:0|[1-9][0-9]{0,4})|attempts=(?:0|[1-9][0-9]?)");
+    private static final Pattern LIVE_SNAPSHOT_COUNT =
+            Pattern.compile("(?:delivery_)?count=(?:0|[1-9][0-9]?|1[01][0-9]|12[0-8])");
+    private static final Set<String> LIVE_SKIP_REASONS = Set.of(
+            "reason=MASTER_DENIED", "reason=APP_DENIED", "reason=ORIGIN_DENIED",
+            "reason=ACCESS_UNAVAILABLE", "reason=QUIET");
+    private static final Set<String> CLOCK_BINDINGS = Set.of(
+            "binding=VERIFIED", "binding=IMPORTED_ID", "binding=SHARED_ID", "binding=FIRST_COUNT",
+            "binding=LEGACY_TIME", "binding=MIRRORED_STATE", "binding=INSTANCE_CHANGED",
+            "binding=PARENT_MISMATCH", "binding=SCHEDULE_MISMATCH", "binding=TIME_MISMATCH",
+            "binding=COUNT_MISMATCH", "binding=STATE_MISMATCH");
 
     private static Set<String> words(String values) {
         return new HashSet<>(Arrays.asList(values.split(" ")));
@@ -32,7 +45,8 @@ final class DiagnosticEvents {
             + "DAILY_CLOCK_TITLE_UNAVAILABLE DAILY_CLOCK_OPEN_SENT DAILY_CLOCK_OPEN_FAILED "
             + "DAILY_CLOCK_END_UNCONFIRMED DAILY_CLOCK_EVENT_FAILED DAILY_CLOCK_QUEUE_FULL "
             + "DAILY_CLOCK_RING_CHANGED DAILY_CLOCK_HEALTH_OUTBOUND DAILY_CLOCK_HEALTH_UNANSWERED "
-            + "DAILY_CLOCK_STATUS "
+            + "DAILY_CLOCK_STATUS DAILY_CLOCK_HEALTH_READY DAILY_CLOCK_DELIVERY "
+            + "DAILY_HEALTH_HISTORY_UNAVAILABLE TIMER_HISTORY_UNAVAILABLE "
             + "DAILY_CALENDAR_OPEN_SENT DAILY_CALENDAR_OPEN_FAILED DAILY_CALENDAR_END_UNCONFIRMED "
             + "DAILY_CALENDAR_EVENT_FAILED DAILY_CALENDAR_QUEUE_FULL "
             + "DAILY_CALENDAR_HEALTH_OUTBOUND DAILY_CALENDAR_HEALTH_UNANSWERED DAILY_CALENDAR_STATUS "
@@ -53,7 +67,7 @@ final class DiagnosticEvents {
             + "WECHAT_ICON_REQUESTED WECHAT_ICON_UNAVAILABLE "
             + "WECHAT_NATIVE_PASSTHROUGH WECHAT_NATIVE_RESUME_FAILED WECHAT_NATIVE_SWITCH_RESTORE_REQUESTED "
             + "HEALTH_LIVE_READY HEALTH_LIVE_DISPATCH HEALTH_LIVE_TEST "
-            + "HEALTH_LIVE_DELIVERY_SOURCE HEALTH_LIVE_SUBMISSION HEALTH_LIVE_SNAPSHOT "
+            + "HEALTH_LIVE_DELIVERY_SOURCE HEALTH_LIVE_SUBMISSION HEALTH_LIVE_SNAPSHOT HEALTH_LIVE_SKIPPED "
             + "DAEMON_LIVE_READY DAEMON_LIVE_FORWARD DAEMON_LIVE_REMOVE "
             + "DAEMON_NOTIFY_DND_MUTED DAEMON_NOTIFY_SILENT_PUSH DAEMON_DND_REQUEST "
             + "HEALTH_SLEEP_DND_READY HEALTH_SLEEP_DND_DEGRADED HEALTH_SLEEP_ACTION HEALTH_SLEEP_DND_APPLIED HEALTH_SLEEP_MEDIA_PAUSED HEALTH_SLEEP_VIDEO_STOPPED "
@@ -75,13 +89,15 @@ final class DiagnosticEvents {
             + "HEALTH_DISPATCH_FALLBACK_DIRECT HEALTH_DISPATCH_FAILED "
             + "HEALTH_DEVICE_ACTION_INTENT HEALTH_SDK_ACTION HEALTH_ACTION_DUAL_CONFIRMED "
             + "DAILY_HEALTH_READY DAILY_HEALTH_UNAVAILABLE DAILY_HEALTH_SERVICE_RECEIVED DAILY_HEALTH_DISPATCH_UNCONFIRMED DAILY_HEALTH_ENDED "
+            + "DAILY_HEALTH_SENT DAILY_HEALTH_SENT_DIRECT DAILY_HEALTH_WATCH_CHECK DAILY_HEALTH_WATCH_UNAVAILABLE DAILY_HEALTH_BUSY "
+            + "DAILY_HEALTH_BACKGROUND_RESTRICTED DAILY_HEALTH_FAILED DAILY_HEALTH_DISABLED DAILY_HEALTH_DENIED "
             + "DAILY_HEALTH_OUTBOUND DAILY_HEALTH_DISMISS DAILY_HEALTH_SNOOZE "
             + "DAILY_HEALTH_CLOSE_OUTBOUND DAILY_HEALTH_CONTROL_UNAVAILABLE DAILY_HEALTH_REPORT_UNAVAILABLE "
             + "HEALTH_TEST_REQUESTED HEALTH_TEST_STATUS HEALTH_TEST_FINISHED "
             + "CLOCK_LIVE_ACTION CLOCK_ACTION_TERMINAL CLOCK_ACTION_BINDING_UNAVAILABLE "
             + "CLOCK_ACTION_NATIVE_SNOOZE_UNAVAILABLE CLOCK_ACTION_SCHEDULE_CHANGED CLOCK_ACTION_SERVICE_CHANGED "
             + "TIMER_CLOCK_UNAVAILABLE TIMER_CLOCK_RING TIMER_CLOCK_END TIMER_CLOCK_PLAYBACK_ENDED TIMER_CLOCK_ACTIONS_UNAVAILABLE TIMER_CLOCK_ACTION TIMER_CLOCK_READY CLOCK_RING_BOUND CLOCK_DISMISS_BOUND CLOCK_SNOOZE_BOUND CLOCK_TERMINAL_UNCONFIRMED "
-            + "CLOCK_RING_SNAPSHOT_FAILED CLOCK_RING_SNAPSHOT_UNCONFIRMED CLOCK_RING_QUEUE_FULL "
+            + "CLOCK_RING_SNAPSHOT_FAILED CLOCK_RING_SNAPSHOT_UNCONFIRMED CLOCK_RING_QUEUE_FULL CLOCK_RING_WAIT CLOCK_RING_FORWARD_END "
             + "CLOCK_EARLY_CAPTURE_READY CLOCK_EARLY_CAPTURE_UNAVAILABLE CLOCK_EARLY_CAPTURE_FAILED "
             + "HOST_STARTUP_CAPTURE_READY HOST_STARTUP_CAPTURE_UNAVAILABLE HOST_STARTUP_CAPTURE_FAILED "
             + "ALARM_BEFORE_FAILED ALARM_AFTER_FAILED ALARM_CAPTURE_FAILED ALARM_HOOK_ROLLBACK_FAILED");
@@ -136,9 +152,15 @@ final class DiagnosticEvents {
         int space = raw.indexOf(' ');
         String name = space < 0 ? raw : raw.substring(0, space);
         if (!EVENTS.contains(name)) return null;
+        boolean clockRetry = name.equals("DAILY_CLOCK_HEALTH_READY") || name.equals("DAILY_CLOCK_DELIVERY");
         StringBuilder safe = new StringBuilder(name);
         if (space >= 0) for (String field : raw.substring(space + 1).split(" ")) {
             if (SAFE_FIELDS.contains(field) || field.matches("repeated=[1-9][0-9]{0,5}")
+                    || (clockRetry && CLOCK_RETRY_FIELD.matcher(field).matches())
+                    || (name.equals("HEALTH_LIVE_SNAPSHOT") && LIVE_SNAPSHOT_COUNT.matcher(field).matches())
+                    || (name.equals("HEALTH_LIVE_SKIPPED") && LIVE_SKIP_REASONS.contains(field))
+                    || ((name.equals("CLOCK_RING_WAIT") || name.equals("CLOCK_RING_BOUND")) && CLOCK_BINDINGS.contains(field))
+                    || (name.equals("DAILY_HEALTH_WATCH_CHECK") && field.equals("result=WATCH_DISCONNECTED"))
                     || field.equals("window=120s")) safe.append(' ').append(field);
         }
         return safe.length() > 210 ? null : safe.toString();

@@ -49,7 +49,7 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         return thread;
     });
     private final DailyAlarmObservation daily = new DailyAlarmObservation();
-    private record PendingDaily(TargetProfile source, Intent intent) {}
+    private record PendingDaily(TargetProfile source, Intent intent, DailyOpenTime time) {}
     private final StartupEventBuffer<String, PendingDaily> startupReminders = new StartupEventBuffer<>(32, PhoneRingWire.MAX_AGE);
     private final AtomicInteger testSequence = new AtomicInteger(TEST_ID_BASE);
 
@@ -228,7 +228,8 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         live.startDispatch();
         startupReminders.attach((key, pending) -> worker.execute(() -> {
             try {
-                if (installed) handleDailyMessage(pending.source(), pending.intent());
+                if (installed && (DailyAlarmWire.END.equals(pending.intent().getAction())
+                        || !startupReminders.terminated(key))) handleDailyMessage(pending.source(), pending.intent(), pending.time());
             } catch (RuntimeException | LinkageError error) {
                 ProbeLog.failure("DAILY_HEALTH_CONTROL_UNAVAILABLE", error);
             }
@@ -473,14 +474,16 @@ final class HealthAlarmBridge extends BroadcastReceiver {
                 try {
                     if (registered && SenderVerifier.verifyReminderSender(app, senderProfile, uid, pkg)) {
                         String run = intent.getStringExtra("run");
-                        long at = intent.getLongExtra("at", 0), elapsed = intent.getLongExtra("elapsed", -1);
+                        if (!DailyAlarmWire.isRun(run)) return;
                         boolean terminal = DailyAlarmWire.END.equals(action);
                         // Older Timer END messages intentionally have no timestamps. Sender and
                         // run are authenticated; age the startup tombstone from receipt instead.
-                        if (terminal) { at = receivedAt; elapsed = receivedElapsed; }
-                        if (DailyAlarmWire.isRun(run) && DailyAlarmWire.inWindow(at, elapsed, PhoneRingWire.MAX_AGE))
-                            startupReminders.put(pkg + ":" + run, new PendingDaily(senderProfile, new Intent(intent)),
-                                    at, elapsed, terminal);
+                        DailyOpenTime time = terminal ? new DailyOpenTime(receivedAt, receivedElapsed)
+                                : readOpenTime(intent);
+                        if (time.fresh(senderProfile, intent.getIntExtra("reminder", 0),
+                                System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+                            startupReminders.put(pkg + ":" + run, new PendingDaily(senderProfile, new Intent(intent), time),
+                                    time.verifiedAt(), time.verifiedElapsed(), terminal);
                     }
                 } catch (RuntimeException | LinkageError error) {
                     ProbeLog.failure("DAILY_HEALTH_CONTROL_UNAVAILABLE", error);
@@ -493,10 +496,20 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         }
     }
 
-    private void handleDailyMessage(TargetProfile source, Intent intent) {
+    private static DailyOpenTime readOpenTime(Intent intent) {
+        long at = intent.getLongExtra("at", 0), start = intent.getLongExtra("elapsed", -1);
+        if (!intent.getBooleanExtra("deliveryRetry", false)
+                || (!intent.hasExtra(DailyOpenTime.VERIFIED_AT) && !intent.hasExtra(DailyOpenTime.VERIFIED_ELAPSED)))
+            return new DailyOpenTime(at, start);
+        // A partial stamp must fail validation, even inside the legacy window.
+        return new DailyOpenTime(at, start, intent.getLongExtra(DailyOpenTime.VERIFIED_AT, 0),
+                intent.getLongExtra(DailyOpenTime.VERIFIED_ELAPSED, -1));
+    }
+
+    private void handleDailyMessage(TargetProfile source, Intent intent, DailyOpenTime time) {
         String run = intent.getStringExtra("run");
         int reminder = intent.getIntExtra("reminder", 0);
-        long at = intent.getLongExtra("at", 0), start = intent.getLongExtra("elapsed", -1);
+        long at = time.at(), start = time.start();
         if (!DailyAlarmWire.isRun(run) || reminder <= 0) return;
         boolean timer = TimerRing.TYPE.equals(intent.getStringExtra(TimerRing.TYPE_EXTRA));
         if (timer != TimerRing.timerNotice(reminder) || (timer && source != TargetProfile.CLOCK)) return;
@@ -510,10 +523,12 @@ final class HealthAlarmBridge extends BroadcastReceiver {
                 cancelDailyTimeout();
                 if (shouldClose && closeWatch) closeDaily(owner);
             }
+            // Keep a terminal run closed even if Health restarts with an older OPEN still pending.
+            if (source == TargetProfile.CLOCK && !timer) claimDispatch(run, elapsed, false);
             return;
         }
 
-        if (!DailyAlarmWire.inWindow(at, start, PhoneRingWire.MAX_AGE, wall, elapsed)) return;
+        if (!time.fresh(source, reminder, wall, elapsed)) return;
         if (!settings.isEnabledFor(source, timer)) {
             dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, "DISABLED", wall, elapsed), "");
             return;
@@ -556,6 +571,7 @@ final class HealthAlarmBridge extends BroadcastReceiver {
         if (sdkObserverReady && readiness != null) {
             WatchCheck check = checkWatch();
             if (!check.canSend()) {
+                if (deliveryRetry) ProbeLog.info("DAILY_HEALTH_WATCH_CHECK source=CLOCK result=" + check.state());
                 dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, "WATCH_UNAVAILABLE", wall, elapsed), "");
                 return;
             }
@@ -564,7 +580,8 @@ final class HealthAlarmBridge extends BroadcastReceiver {
 
         wall = System.currentTimeMillis();
         elapsed = SystemClock.elapsedRealtime();
-        String armed = daily.arm(source, run, reminder, at, start, deviceMac, identifier, wall, elapsed,
+        if (!time.fresh(source, reminder, wall, elapsed)) return;
+        String armed = daily.arm(source, run, reminder, time, deviceMac, identifier, wall, elapsed,
                 sdkObserverReady && deviceMac != null);
         if (armed == null) return;
         if (!"READY".equals(armed)) {
@@ -574,9 +591,17 @@ final class HealthAlarmBridge extends BroadcastReceiver {
 
         // Commit before entering either dispatch path. A crash can otherwise lose both the
         // in-memory session and its acknowledgement while the watch has already received OPEN.
-        if (timer && !claimTimerDispatch(run, elapsed)) {
-            daily.abort(run, reminder);
-            dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, "DISPATCH_UNCONFIRMED", wall, elapsed), "");
+        if (timer || deliveryRetry) {
+            var claim = claimDispatch(run, elapsed, timer);
+            if (claim != ReminderDispatchHistory.Claim.RESERVED) {
+                daily.abort(run, reminder);
+                String result = claim == ReminderDispatchHistory.Claim.DUPLICATE ? "DISPATCH_UNCONFIRMED" : "UNAVAILABLE";
+                dailyReport(new DailyAlarmObservation.Evidence(source, run, reminder, result, wall, elapsed), "");
+                return;
+            }
+        }
+        if (deliveryRetry && !time.fresh(source, reminder, System.currentTimeMillis(), SystemClock.elapsedRealtime())) {
+            releaseUnsentAlarm(run, reminder);
             return;
         }
 
@@ -584,10 +609,14 @@ final class HealthAlarmBridge extends BroadcastReceiver {
 
         HealthExternalSender.Dispatch dispatch = sender.open(
                 run, reminder, at, title, snooze, deviceMac,
-                () -> daily.markDirectDispatched(run, reminder));
+                () -> {
+                    if (!time.fresh(source, reminder, System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+                        throw new IllegalStateException("STALE_OPEN");
+                    daily.markDirectDispatched(run, reminder);
+                });
         lastDispatchMode = dispatch.mode();
         if (!dispatch.accepted()) {
-            if (deliveryRetry && !daily.releaseUndispatched(run, reminder)) {
+            if (deliveryRetry && !releaseUnsentAlarm(run, reminder)) {
                 // Direct send was entered: an exception does not prove that nothing reached the watch.
                 daily.dispatched(run, reminder, "DISPATCH_UNCONFIRMED");
                 scheduleDailyTimeout();
@@ -607,12 +636,27 @@ final class HealthAlarmBridge extends BroadcastReceiver {
                 System.currentTimeMillis(), SystemClock.elapsedRealtime()), dispatch.mode());
     }
 
-    private boolean claimTimerDispatch(String run, long elapsed) {
+    private static final String ALARM_HISTORY = "watchlink_alarm_dispatch_v1";
+
+    private ReminderDispatchHistory.Claim claimDispatch(String run, long elapsed, boolean timer) {
+        String failure = timer ? "TIMER_HISTORY_UNAVAILABLE" : "DAILY_HEALTH_HISTORY_UNAVAILABLE";
         try {
-            return TimerDispatchHistory.claim(app.getSharedPreferences("watchlink_timer_dispatch_v1", Context.MODE_PRIVATE),
-                    run, elapsed);
+            String name = timer ? "watchlink_timer_dispatch_v1" : ALARM_HISTORY;
+            var claim = ReminderDispatchHistory.claim(app.getSharedPreferences(name, Context.MODE_PRIVATE), run, elapsed);
+            if (claim == ReminderDispatchHistory.Claim.UNAVAILABLE) ProbeLog.info(failure);
+            return claim;
         } catch (RuntimeException unavailable) {
-            ProbeLog.failure("TIMER_HISTORY_UNAVAILABLE", unavailable);
+            ProbeLog.failure(failure, unavailable);
+            return ReminderDispatchHistory.Claim.UNAVAILABLE;
+        }
+    }
+
+    private boolean releaseUnsentAlarm(String run, int reminder) {
+        if (!daily.releaseUndispatched(run, reminder)) return false;
+        try {
+            return ReminderDispatchHistory.release(app.getSharedPreferences(ALARM_HISTORY, Context.MODE_PRIVATE), run);
+        } catch (RuntimeException unavailable) {
+            ProbeLog.failure("DAILY_HEALTH_HISTORY_UNAVAILABLE", unavailable);
             return false;
         }
     }

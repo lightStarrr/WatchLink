@@ -569,11 +569,14 @@ final class HealthDaemonLiveBridge {
             String template = extras == null ? null : extras.getString(Notification.EXTRA_TEMPLATE);
             Object rawOplus = extras == null ? null : extras.get("oplusLiveAlertAppConfig");
             String oplusConfig = rawOplus instanceof String s ? s : null;
+            String oplusCard = charSeq(extras, "oplus.livealert.card");
+            String oplusCapsule = charSeq(extras, "oplus.livealert.capsule");
             boolean ongoing = (n.flags & Notification.FLAG_ONGOING_EVENT) != 0;
             String pkg = sbn.getPackageName();
             if (!promoted
                     && (template == null || !template.endsWith("ProgressStyle"))
                     && (oplusConfig == null || oplusConfig.isEmpty())
+                    && oplusCard.isEmpty() && oplusCapsule.isEmpty()
                     && !ongoing) {
                 return null;
             }
@@ -589,7 +592,7 @@ final class HealthDaemonLiveBridge {
             return PantanalFluidParser.parsePromotedNotification(
                     sbn.getKey(), pkg, label, n.flags, promoted, template, oplusConfig,
                     title, text, bigText, subText, shortCrit, progress, progressMax, indet,
-                    charSeq(extras, Notification.EXTRA_TITLE_BIG));
+                    charSeq(extras, Notification.EXTRA_TITLE_BIG), oplusCard, oplusCapsule);
         } catch (Throwable ignored) {
             return null;
         }

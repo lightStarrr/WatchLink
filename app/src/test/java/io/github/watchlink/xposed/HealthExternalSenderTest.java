@@ -4,6 +4,7 @@ import android.content.Context;
 import io.github.watchlink.alarm.probe.TargetProfile;
 import io.github.watchlink.validation.HuaweiReminderService;
 import io.github.watchlink.validation.HuaweiReminderService.OpenSnooze;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 import static org.junit.Assert.*;
@@ -20,6 +21,72 @@ public class HealthExternalSenderTest {
     static class AmbiguousProvider {
         public static FakeMgr d(Context c) { return null; }
         public static FakeMgr e(Context c) { return null; }
+    }
+
+    static class DeviceCommand {
+        String device;
+        public void setServiceID(int id) {}
+        public void setCommandID(int id) {}
+        public void setDataContent(byte[] data) {}
+        public void setDataLen(int length) {}
+        public void setmIdentify(String device) {
+            if (device.isEmpty()) throw new IllegalArgumentException();
+            this.device = device;
+        }
+    }
+    static class BrokenCommand extends DeviceCommand {
+        BrokenCommand() { throw new IllegalStateException(); }
+    }
+    static class DeviceManager {
+        public static DeviceManager unavailable(Context app) { return null; }
+        public static DeviceManager ready(Context app) { return new DeviceManager(); }
+        public void sendDeviceData(DeviceCommand command) {
+            if ("throw".equals(command.device)) throw new IllegalStateException();
+        }
+    }
+
+    private static HealthExternalSender.DirectChannel channel(String factory, Class<? extends DeviceCommand> type)
+            throws ReflectiveOperationException {
+        return new HealthExternalSender.DirectChannel(
+                DeviceManager.class.getDeclaredMethod(factory, Context.class),
+                DeviceManager.class.getDeclaredMethod("sendDeviceData", DeviceCommand.class),
+                null, null, type.getDeclaredConstructor(),
+                type.getMethod("setServiceID", int.class), type.getMethod("setCommandID", int.class),
+                type.getMethod("setDataContent", byte[].class), type.getMethod("setDataLen", int.class),
+                type.getMethod("setmIdentify", String.class));
+    }
+
+    @Test public void directSetupFailuresLeaveTheAlarmRetryable() throws Exception {
+        var session = new DailyAlarmObservation();
+        String id = HuaweiReminderService.dailyIdentifier("run", 7, 0);
+        assertEquals("READY", session.arm("run", 7, 1000, 500, "watch", id, 1000, 500, true));
+        Runnable mark = () -> session.markDirectDispatched("run", 7);
+        byte[] payload = {1};
+        assertThrows(IllegalStateException.class, () ->
+                channel("unavailable", DeviceCommand.class).send(null, "watch", 8, 9, payload, mark));
+        assertThrows(InvocationTargetException.class, () ->
+                channel("ready", BrokenCommand.class).send(null, "watch", 8, 9, payload, mark));
+        assertThrows(InvocationTargetException.class, () ->
+                channel("ready", DeviceCommand.class).send(null, "", 8, 9, payload, mark));
+        assertTrue(session.releaseUndispatched("run", 7));
+    }
+
+    @Test public void sdkThrowAfterInvocationPreventsRedispatch() throws Exception {
+        var session = new DailyAlarmObservation();
+        String id = HuaweiReminderService.dailyIdentifier("run", 7, 0);
+        assertEquals("READY", session.arm("run", 7, 1000, 500, "watch", id, 1000, 500, true));
+        var direct = channel("ready", DeviceCommand.class);
+        assertThrows(InvocationTargetException.class, () -> direct.send(null, "throw", 8, 9,
+                new byte[]{1}, () -> session.markDirectDispatched("run", 7)));
+        assertFalse(session.releaseUndispatched("run", 7));
+    }
+
+    @Test public void directCommandsCanSendWithOrWithoutAnAlarmMarker() throws Exception {
+        var direct = channel("ready", DeviceCommand.class);
+        int[] calls = {0};
+        direct.send(null, "watch", 8, 9, new byte[]{1}, () -> calls[0]++);
+        direct.send(null, "watch", 8, 10, new byte[]{1}, null);
+        assertEquals(1, calls[0]);
     }
 
     @Test public void openPayloadMatchesHuaweiService8Command9TlvLayout() {

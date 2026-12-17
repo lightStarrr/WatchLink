@@ -435,6 +435,10 @@ public final class ModuleScope {
         writeRemoteBoolean(WatchLinkPrefs.KEY_LIVE_WINDOW_ENABLED, enabled, callback);
     }
 
+    public static void writeRemoteIndependentDeliveryEnabled(boolean enabled, Consumer<Boolean> callback) {
+        writeRemoteBoolean(WatchLinkPrefs.KEY_INDEPENDENT_DELIVERY, enabled, callback);
+    }
+
     /** Persists the independent Game Flashback sync toggle to LSPosed RemotePreferences. */
     public static void writeRemoteGameFlashbackEnabled(boolean enabled, Consumer<Boolean> callback) {
         writeRemoteBoolean(WatchLinkPrefs.KEY_GAME_FLASHBACK_ENABLED, enabled, callback);

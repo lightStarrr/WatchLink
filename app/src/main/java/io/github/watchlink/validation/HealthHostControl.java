@@ -165,6 +165,8 @@ public final class HealthHostControl {
             "SUPPORTED_LIVE_LEVEL", "SUPPORTED_BASIC", "UNSUPPORTED", "WATCH_DISCONNECTED", "UNKNOWN");
     private static final Set<String> LIVE_RESULTS = Set.of(
             "NONE", "OPENED", "UPDATED", "CLOSED", "WATCH_DISCONNECTED",
+            "SUBMITTED", "PENDING_RETRY", "MASTER_DENIED", "APP_DENIED", "ORIGIN_DENIED",
+            "ACCESS_UNAVAILABLE", "QUIET",
             "UNSUPPORTED_WATCH", "DISABLED", "BG_RESTRICTED", "FAILED");
     private static final Set<String> LIVE_SOURCES = Set.of("NONE", "UMS", "DAEMON", "TEST", "CLOCK_TIMER");
     private static final Set<String> LIVE_TEST_STATES = Set.of(

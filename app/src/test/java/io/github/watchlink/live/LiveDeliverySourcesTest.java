@@ -6,6 +6,27 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class LiveDeliverySourcesTest {
+    @Test public void revokedUmsStageIsNotReplayedBySurvivingNotification() {
+        var sources = new LiveDeliverySources();
+        var notification = card("daemon:test", "one", "商家备餐中");
+        var fluid = card("ums:test", "one", "骑手配送中");
+        sources.upsert(notification, 1);
+        var shown = only(sources.upsert(fluid, 2));
+        var tracker = new LiveWindowTracker();
+        tracker.onUpsert(shown, 2);
+        sources.forgetRevoked(p -> p.source().equals("UMS"));
+        var close = only(tracker.closeMatching(p -> p.source().equals("UMS")));
+        assertEquals(LiveWindowPayload.OP_CLOSE, close.operation());
+        assertEquals(shown.stableKey(), close.stableKey());
+        assertFalse(sources.contains("ums:test"));
+        assertTrue(sources.contains("daemon:test"));
+        var fresh = only(sources.upsert(notification, 4));
+        assertEquals("DAEMON", fresh.source());
+        assertEquals(notification.title(), fresh.title());
+        assertEquals(shown.stableKey(), fresh.stableKey());
+        assertEquals(LiveWindowPayload.OP_CREATE, tracker.onUpsert(fresh, 4).operation());
+    }
+
     private static final String APP = "com.sankuai.meituan";
     private static LiveWindowPayload card(String key, String pkg, String order, String status, String eta) {
         return new LiveWindowPayload(key.startsWith("ums:") ? "UMS" : "DAEMON", key, pkg,

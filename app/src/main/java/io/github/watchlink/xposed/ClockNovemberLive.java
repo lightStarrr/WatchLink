@@ -179,19 +179,32 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     }
 
     private boolean confirmStart(Context c, ClockNovemberOccurrence ring, long started, long elapsed) throws Exception {
-        if (!isCurrent(ring) || actions == null || !actions.capturedInstanceCurrent(ring)) return false;
-        ClockInventory read = stable(c);
-        if (!sameParent(read, ring) || !ring.actionableRow(read.schedules.get(ring.schedule))) return false;
+        if (!isCurrent(ring) || actions == null) return false;
+        if (!actions.capturedInstanceCurrent(ring)) return waiting(ClockRingBinding.INSTANCE_CHANGED);
+        ClockInventory read = stable(c, ring);
+        ClockRingBinding binding = ClockRingBinding.check(ring, read, started);
+        if (binding != ClockRingBinding.VERIFIED) {
+            // Give the provider one polling interval to settle before giving up reverse control.
+            if (!binding.reminderOnly() || SystemClock.elapsedRealtime() - elapsed < ClockRingConfirmation.INTERVAL)
+                return waiting(binding);
+        }
         if (!isCurrent(ring) || !actions.capturedInstanceCurrent(ring)
-                || !PhoneRingWire.fresh(started, elapsed, System.currentTimeMillis(), SystemClock.elapsedRealtime())) return false;
+                || !DailyOpenTime.clockFresh(started, elapsed, System.currentTimeMillis(), SystemClock.elapsedRealtime())) return false;
         int configured = read.rows.get(ring.parent).snooze;
-        PhoneRingWire.Event start = PhoneRingWire.Event.ring(ring.key(), started, elapsed, ring.snoozes,
-                configured, actions.nativeAllowsSnooze(ring, configured), actions.actionsResolved());
+        PhoneRingWire.Event start = binding.reminderOnly()
+                ? PhoneRingWire.Event.reminderOnly(ClockRingBinding.key(ring, read), started, elapsed)
+                : PhoneRingWire.Event.ring(ring.key(), started, elapsed, ring.snoozes,
+                        configured, actions.nativeAllowsSnooze(ring, configured), actions.actionsResolved());
         endings.bind(ring, start);
         actions.bound(ring, start);
-        ProbeLog.info("CLOCK_RING_BOUND");
+        ProbeLog.info("CLOCK_RING_BOUND binding=" + binding.name());
         actions.occurrence(start);
         return true;
+    }
+
+    private static boolean waiting(ClockRingBinding binding) {
+        ProbeLog.info("CLOCK_RING_WAIT binding=" + binding.name());
+        return false;
     }
 
     @Override public ClockNovemberOccurrence capture(Object occurrence) throws ReflectiveOperationException {
@@ -240,16 +253,18 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     }
 
     @Override public boolean stillRinging(Context app, ClockNovemberOccurrence ring) throws Exception {
-        if (!isCurrent(ring) || !endings.owns(ring) || actions == null || !actions.capturedInstanceCurrent(ring)) return false;
-        ClockInventory read = stable(app);
-        ClockInventory.Schedule row = read.schedules.get(ring.schedule);
-        return isCurrent(ring) && actions.capturedInstanceCurrent(ring) && sameParent(read, ring) && ring.actionableRow(row);
+        PhoneRingWire.Event start = endings.startFor(ring);
+        if (!isCurrent(ring) || start == null || actions == null || !actions.capturedInstanceCurrent(ring)) return false;
+        ClockInventory read = stable(app, ring);
+        return ClockRingBinding.check(ring, read, start.at()).confirms(start, ring, read)
+                && isCurrent(ring) && actions.capturedInstanceCurrent(ring);
     }
 
-    private ClockInventory stable(Context app) throws Exception {
+    private ClockInventory stable(Context app, ClockNovemberOccurrence ring) throws Exception {
         long before = revision.get();
-        ClockInventory first = ClockInventory.readLive(app);
-        ClockInventory second = ClockInventory.readLive(app);
+        long legacy = ring.time == 0 ? ring.schedule : 0;
+        ClockInventory first = ClockInventory.readLive(app, legacy);
+        ClockInventory second = ClockInventory.readLive(app, legacy);
         if (before != revision.get() || !first.same(second)) throw new IllegalStateException("PHONE_LIVE_CHANGED");
         return second;
     }
@@ -263,8 +278,16 @@ final class ClockNovemberLive implements ClockLiveActions.Reader {
     }
 
     private void finish(Context c, Stop stop) {
+        // The service has already accepted the exact STOP. A reminder-only session
+        // has no phone action to verify and must not linger on a non-native parent ID.
+        var start = endings.startFor(stop.ring);
+        if (start != null && start.forwardOnly()) {
+            actions.occurrence(endings.take(stop.ring, stop.at, stop.elapsed));
+            ProbeLog.info("CLOCK_RING_FORWARD_END");
+            return;
+        }
         var end = endings.verifiedStop(stop.ring, stop.at, stop.elapsed, () -> {
-            ClockInventory read = stable(c);
+            ClockInventory read = stable(c, stop.ring);
             return terminalParent(read, stop)
                     && stop.ring.terminal(stop.dismissed, read.schedules.get(stop.ring.schedule), stop.at);
         });
