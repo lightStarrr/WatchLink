@@ -49,7 +49,7 @@ final class OHealthUiBridge implements AutoCloseable {
     boolean busy(){return installing;}
     private final Map<View,Boolean> activityNotes=new WeakHashMap<>();
     private final ThreadLocal<Boolean> scaleCard=ThreadLocal.withInitial(()->false);
-    private java.lang.reflect.Method accountGetter;
+    private volatile java.lang.reflect.Method accountGetter;
     private record Restore(TextView text,CharSequence value,int visibility,View row,int rowVisibility,View.OnClickListener click) {
         void restore() { text.setText(value); text.setVisibility(visibility); row.setVisibility(rowVisibility); row.setOnClickListener(click); }
     }
@@ -73,6 +73,25 @@ final class OHealthUiBridge implements AutoCloseable {
         try { metricCards.installEarly(); }
         catch(Exception e) { metricCards.close();metricCards=null;ProbeLog.info("HEALTH_SYNC_CARD_EARLY_UNAVAILABLE error="+e.getClass().getSimpleName()); }
     }
+    String deviceAccount() throws Exception {
+        Object current;
+        if(accountGetter!=null)current=accountGetter.invoke(null);
+        else {
+            // 6.13.2: the wallet wrapper is absent. Ask the public host facade.
+            Class<?> api=Class.forName("com.heytap.health.account.internal.IInternal",false,loader);
+            Class<?> impl=Class.forName("com.heytap.health.account.impl.InternalImpl",false,loader);
+            var getter=api.getMethod("getAccount");
+            Class<?> type=getter.getReturnType();
+            if(!api.isAssignableFrom(impl)||!type.getName().startsWith("com.heytap.health.account.impl.manager.")||
+                    type.getMethod("getSsoid").getReturnType()!=String.class){
+                ProbeLog.info("HEALTH_SYNC_DEVICE_EMPTY_NO_SYMBOL");throw new NoSuchMethodException();
+            }
+            current=getter.invoke(impl.getConstructor().newInstance());
+        }
+        String uid=(String)HostDatabase.call(current,"getSsoid");
+        if(uid==null||uid.isBlank()||uid.equals("0")||uid.startsWith("com."))throw new IllegalStateException("OPPO_LOGIN_REQUIRED");
+        return uid;
+    }
     void install() {
         installing=true;
         try {
@@ -85,6 +104,9 @@ final class OHealthUiBridge implements AutoCloseable {
             var info=app.getApplicationInfo(); List<String> sources=new ArrayList<>(); sources.add(info.sourceDir);
             if(info.splitSourceDirs!=null) sources.addAll(List.of(info.splitSourceDirs));
             var symbols=OHealthSymbolResolver.resolve(new ApkSymbolCache(app,"ohealth_ui"),sources.toArray(String[]::new));
+            // Device rendering must not depend on wallet/sleep symbols.
+            devicePage=new OHealthDeviceBridge(module,loader,app,settings,this);
+            try{devicePage.install(symbols);}catch(Exception e){devicePage.close();ProbeLog.info("HEALTH_SYNC_DEVICE_PAGE_UNAVAILABLE error="+e.getClass().getSimpleName());}
             try { phoneCards.install(symbols); }
             catch(Throwable e) { phoneCards.close(); ProbeLog.info("HEALTH_SYNC_PHONE_CARDS_UNAVAILABLE error="+e.getClass().getSimpleName()); }
             phoneSources=new OHealthPhoneBridge(module,loader,app,settings);
@@ -109,11 +131,13 @@ final class OHealthUiBridge implements AutoCloseable {
                     Object[] args=chain.getArgs().toArray();args[1]=2;args[2]="Phone";return chain.proceed(args);
                 }));
             }
-            String[] accountSymbol=symbols.get("UiAccount").split("#");
+            String[] accountSymbol=Objects.toString(symbols.get("UiAccount"),"").split("#");
+            if(accountSymbol.length==2){
             accountGetter=Class.forName(accountSymbol[0],false,loader).getDeclaredMethod(accountSymbol[1]);
             napCards=new OHealthNapBridge(module,loader,app,settings,this);
             try {napCards.install(sources.toArray(String[]::new),accountGetter);}
             catch(Exception | LinkageError e){napCards.unavailable(e);}
+            }
             // The native day card only opens composition details for rendering categories 2/3.
             // mm.j already infers category 3 for a non-empty modern bodyCompositionDetail.
             // Apply that same presentation rule to our records; the stored/cloud source stays unset.
@@ -181,8 +205,6 @@ final class OHealthUiBridge implements AutoCloseable {
             try{metricCards.install(symbols);}catch(Exception e){metricCards.close();ProbeLog.info("HEALTH_SYNC_METRIC_CARDS_UNAVAILABLE error="+e.getClass().getSimpleName());}
             homeRefresh=new OHealthHomeRefreshBridge(module,loader,app,metricCards,()->{if(featureAccess!=null)featureAccess.invalidate();});
             try{homeRefresh.install(symbols);}catch(Exception e){homeRefresh.close();ProbeLog.info("HEALTH_SYNC_HOME_REFRESH_UNAVAILABLE error="+e.getClass().getSimpleName());}
-            devicePage=new OHealthDeviceBridge(module,loader,app,settings,this);
-            try{devicePage.install(symbols);}catch(Exception e){devicePage.close();ProbeLog.info("HEALTH_SYNC_DEVICE_PAGE_UNAVAILABLE error="+e.getClass().getSimpleName());}
             featureAccess=new OHealthFeatureAccess(module,loader,app,settings,this);
             try{featureAccess.install(symbols);}catch(Exception e){featureAccess.close();ProbeLog.info("HEALTH_SYNC_CAPABILITY_UNAVAILABLE error="+e.getClass().getSimpleName());}
             try{installActivityNotes();}catch(Exception e){ProbeLog.info("HEALTH_SYNC_ACTIVITY_NOTE_UNAVAILABLE error="+e.getClass().getSimpleName());}

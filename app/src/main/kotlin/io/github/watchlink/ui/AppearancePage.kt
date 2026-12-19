@@ -8,31 +8,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 
 internal fun LazyListScope.appearancePage(
-    selected: InterfaceStyle,
-    onSelect: (InterfaceStyle) -> Unit,
     mode: AppearanceMode,
     onModeSelect: (AppearanceMode) -> Unit,
 ) {
-    item("interface-style") {
-        Card(Modifier.fillMaxWidth().selectableGroup()) {
-            InterfaceStyle.entries.forEachIndexed { index, style ->
-                if (index > 0) HorizontalDivider()
-                BasicComponent(
-                    title = style.title,
-                    summary = when (style) {
-                        InterfaceStyle.MIUIX -> "MIUI 风格"
-                        InterfaceStyle.COUI -> "ColorOS 风格"
-                    },
-                    modifier = Modifier.selectable(
-                        selected = selected == style,
-                        role = Role.RadioButton,
-                        onClick = { onSelect(style) },
-                    ),
-                    endActions = { RadioIndicator(selected == style) },
-                )
-            }
-        }
-    }
     item("appearance-mode-title") { SectionTitle("深浅色模式") }
     item("appearance-mode") {
         Card(Modifier.fillMaxWidth().selectableGroup()) {

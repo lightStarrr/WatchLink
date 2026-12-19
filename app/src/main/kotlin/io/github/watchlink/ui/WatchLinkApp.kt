@@ -95,7 +95,6 @@ internal data class AppUpdateUiState(
 )
 
 internal data class WatchLinkUiState(
-    val interfaceStyle: InterfaceStyle = InterfaceStyle.Default,
     val appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,
     val clockHost: ClockHostControl.Reply? = null,
     val calendarHost: CalendarHostControl.Reply? = null,
@@ -538,10 +537,9 @@ internal fun WatchLinkScreen(
     onCancelLiveTest: () -> Unit,
     onShare: () -> Unit,
     onPredictiveBackEnable: (Boolean) -> Unit,
-    onInterfaceStyleChange: (InterfaceStyle) -> Unit,
     onAppearanceModeChange: (AppearanceMode) -> Unit,
 ) {
-    InterfaceTheme(state.interfaceStyle, state.appearanceMode) {
+    InterfaceTheme(state.appearanceMode) {
         val scroll = rememberLazyListState()
         InterfaceScaffold(
             title = page.title,
@@ -571,8 +569,7 @@ internal fun WatchLinkScreen(
                     ) {
                         when (page) {
                             WatchLinkPage.APPEARANCE -> {
-                                item("appearance-title") { SectionTitle("界面风格") }
-                                appearancePage(state.interfaceStyle, onInterfaceStyleChange, state.appearanceMode, onAppearanceModeChange)
+                                appearancePage(state.appearanceMode, onAppearanceModeChange)
                                 item("watch-card-image-title") { SectionTitle("自定义手表卡片图") }
                                 item("watch-card-image") {
                                     WatchImageSettings(state.scope?.remotePrefsSupported() == true,
@@ -692,7 +689,7 @@ private fun LazyListScope.homePage(
             WatchLinkPage.PURIFICATION to "释放闲置进程与精简后台任务",
         ),
         "应用与诊断" to listOf(
-            WatchLinkPage.APPEARANCE to "界面风格（Miuix / COUI）与返回手势",
+            WatchLinkPage.APPEARANCE to "深浅色模式与返回手势",
             WatchLinkPage.GUIDE to "快速配置、作用域说明与常见问题",
             WatchLinkPage.DIAGNOSTICS to "运行状态、待测试功能、热重载与日志导出",
             WatchLinkPage.ABOUT to (state.appUpdate.release?.takeIf { ReleaseUpdateModel.isNewer(it.versionName(), BuildConfig.VERSION_NAME) }

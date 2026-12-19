@@ -49,7 +49,7 @@
 - 全部开启后不影响手表连接、通知与模块联动，运动健康内存占用可压至约 `170–280 MB`。修改开关后需停止华为运动健康生效，建议全部开启后重启手机一次。
 
 ### 8. 界面与更新
-- 内置 Miuix 与 [COUI](https://github.com/suqi8/coui) 双界面风格，跟随系统深色模式，支持 Android 预测性返回手势。
+- 采用 [COUI](https://github.com/suqi8/coui) 界面风格，跟随系统深色模式，支持 Android 预测性返回手势。
 - 内置 GitHub Releases 手动检查更新，支持国内加速节点检测下载，安装前自动校验包名、SHA-256 与签名一致。
 
 ### 9. 待测试功能（不稳定）
@@ -150,7 +150,6 @@ ColorOS 宿主（时钟 / 日历 / 智慧服务 / 无线设置 / 设备空间）
 ### 开源组件
 
 - [libxposed/api](https://github.com/libxposed/api) & [libxposed/service](https://github.com/libxposed/service)（Modern Xposed API 102）
-- [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix)（Apache-2.0）
 - [suqi8/coui](https://github.com/suqi8/coui)
 - [smali-dexlib2](https://github.com/google/smali)（BSD-3-Clause）
 

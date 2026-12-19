@@ -187,7 +187,12 @@ final class HealthWatchImageResolver implements AutoCloseable {
                 List<String> candidates = selectOrderedImageNames(json, hiLinkId, deviceSubModelId, deviceModel);
                 boolean strict = !safe(hiLinkId).isEmpty() && !safe(deviceSubModelId).isEmpty()
                         && java.util.Arrays.stream(SKU_ARRAY_KEYS).anyMatch(k -> !extractStringArray(json,k).isEmpty());
-                if(strict){
+                // D3 plugins use one standalone product code per finish, not ID-submodel.
+                String standalone = standaloneSku(json, hiLinkId, deviceModel);
+                if (standalone != null) {
+                    candidates = java.util.List.of(standalone);
+                    strict = true;
+                } else if(strict){
                     String token=(hiLinkId+"-"+deviceSubModelId).toLowerCase(Locale.ROOT);
                     candidates.removeIf(n -> !matchesSkuToken(n.toLowerCase(Locale.ROOT),token));
                 }
@@ -335,6 +340,22 @@ final class HealthWatchImageResolver implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    static String standaloneSku(String json, String hiLinkId, String deviceModel) {
+        if (!json.contains("ai_tips_product_")) return null;
+        String hi = safe(hiLinkId), model = safe(deviceModel);
+        Matcher products = Pattern.compile("\"ai_tips_product_([A-Za-z0-9]{3,16})\"\\s*:\\s*\\{([^{}]{1,2048})\\}").matcher(json);
+        List<String> names = extractStringArray(json, "home_background_image_sku");
+        String byModel = null;
+        while (products.find()) {
+            String id = products.group(1), body = products.group(2);
+            String name = "pic_watch_" + id;
+            if (!names.contains(name)) continue;
+            if (id.equalsIgnoreCase(hi)) return name;
+            if (!model.isEmpty() && Pattern.compile("\"ai_tips_deviceModel\"\\s*:\\s*\"" + Pattern.quote(model) + "\"", Pattern.CASE_INSENSITIVE).matcher(body).find()) byModel = name;
+        }
+        return byModel;
     }
 
     static boolean matchesSkuToken(String item,String token) {

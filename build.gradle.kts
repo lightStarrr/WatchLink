@@ -4,7 +4,6 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        // miuix 0.9.4 is published with Kotlin 2.4.20. AGP's built-in Kotlin uses this version.
         classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20")
     }
 }

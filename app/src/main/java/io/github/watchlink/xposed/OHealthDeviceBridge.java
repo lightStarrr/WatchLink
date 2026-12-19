@@ -67,7 +67,7 @@ final class OHealthDeviceBridge implements AutoCloseable {
     private static final class State {Object event,info,wrapper;Snapshot snapshot;long requested;boolean pending,attempted;String id,previousSelection;}
     OHealthDeviceBridge(XposedInterface m,ClassLoader l,Context a,SharedPreferences s,OHealthUiBridge o){module=m;loader=l;app=a;settings=s;owner=o;worker.allowCoreThreadTimeOut(true);}
     private boolean enabled(){return ready&&!closed&&io.github.watchlink.healthsync.HealthSyncConfig.option(settings,HealthSyncConfig.DEVICE,false);}
-    private boolean valid(State state){try{return enabled()&&state!=null&&state.snapshot!=null&&state.snapshot.fresh()&&state.snapshot.account.equals(owner.account());}catch(Exception e){return false;}}
+    private boolean valid(State state){try{return enabled()&&state!=null&&state.snapshot!=null&&state.snapshot.fresh()&&state.snapshot.account.equals(owner.deviceAccount());}catch(Exception e){return false;}}
 
     void install(Map<String,String> symbols)throws Exception {
         // Do not expose an unhooked native hardware action after partial resolution.
@@ -108,11 +108,13 @@ final class OHealthDeviceBridge implements AutoCloseable {
             itemShow.invoke(item);return null;}));
         wrapper=Class.forName(Objects.requireNonNull(symbols.get("DeviceWrapper")),false,loader).getConstructor(infoType);
         devices=uniqueField(controllerType,f->f.getType().getName().equals("com.heytap.health.devicemanager.lock.LockSortTreeSet"));
-        selectedId=uniqueField(controllerType,f->f.getType()==String.class&&!Modifier.isFinal(f.getModifiers())&&!Modifier.isStatic(f.getModifiers()));
+        // 6.13.2: l() -> n() -> E(u). A, C and D are unrelated mutable strings.
+        boolean v61302=app.getPackageManager().getPackageInfo(app.getPackageName(),0).getLongVersionCode()==6130200L;
+        selectedId=uniqueField(controllerType,f->f.getType()==String.class&&!Modifier.isFinal(f.getModifiers())&&!Modifier.isStatic(f.getModifiers())&&(!v61302||f.getName().equals("u")));
         selected=uniqueMethod(controllerType,infoType);
         hooks.add(HealthSyncHooks.hook(module,refresh,"healthsync.device.native.refresh").intercept(chain->{
             Object controller=chain.getThisObject();State state=controllers.computeIfAbsent(controller,k->new State());state.event=chain.getArg(0);
-            if(enabled()&&state.snapshot==null&&latest!=null&&latest.fresh())try{if(latest.account.equals(owner.account()))state.snapshot=latest;}catch(Exception ignored){}
+            if(enabled()&&state.snapshot==null&&latest!=null&&latest.fresh())try{if(latest.account.equals(owner.deviceAccount()))state.snapshot=latest;}catch(Exception ignored){}
             try{if(valid(state)){project(controller,state);if(selected.invoke(controller)==state.info&&hasAttachedHeader(controller)){repaintAttached(controller,state);return null;}}else{detach(controller,state);if(enabled())request(controller);if(state.pending&&!state.attempted&&selected.invoke(controller)==null)return null;}}catch(Exception e){failure("PROJECT",e);}
             return chain.proceed();
         }));
@@ -172,12 +174,12 @@ final class OHealthDeviceBridge implements AutoCloseable {
         state.pending=true;state.requested=SystemClock.elapsedRealtime();
         String imageRevision=settings.getString(io.github.watchlink.appearance.WatchImageConfig.KEY,"");
         worker.execute(()->{try{
-            String account=owner.account();Bundle value=HealthDeviceWire.request(app);
+            String account=owner.deviceAccount();Bundle value=HealthDeviceWire.request(app);
             if(!value.getString("identity","").matches("[0-9a-f]{64}"))throw new IllegalStateException("DEVICE_IDENTITY_MISSING");
             byte[] bytes=value.getByteArray("image");Snapshot prior=state.snapshot;
             Bitmap image=bytes==null?(!value.getBoolean("imageResolved")&&prior!=null&&Objects.equals(prior.data.getString("identity"),value.getString("identity"))?prior.image:null):(prior!=null&&prior.image!=null&&Arrays.equals(prior.imageBytes,bytes)?prior.image:BitmapFactory.decodeByteArray(bytes,0,bytes.length));
             Snapshot snapshot=new Snapshot(account,value,bytes,image,SystemClock.elapsedRealtime());
-            main.post(()->{state.pending=false;state.attempted=true;try{if(!enabled()||!account.equals(owner.account()))return;
+            main.post(()->{state.pending=false;state.attempted=true;try{if(!enabled()||!account.equals(owner.deviceAccount()))return;
                 if(!Objects.equals(imageRevision,settings.getString(io.github.watchlink.appearance.WatchImageConfig.KEY,""))){state.requested=0;request(controller);return;}
                 boolean wasAttached=valid(state)&&hasAttachedHeader(controller);state.snapshot=snapshot;latest=snapshot;project(controller,state);
                 var weak = new java.lang.ref.WeakReference<>(controller);
@@ -305,7 +307,7 @@ final class OHealthDeviceBridge implements AutoCloseable {
     }
     private SharedPreferences currentStatus(){
         try {
-            return HealthSyncBridge.statusFor(app, settings, io.github.watchlink.healthsync.HuaweiHealthReader.hash(owner.account()));
+            return HealthSyncBridge.statusFor(app, settings, io.github.watchlink.healthsync.HuaweiHealthReader.hash(owner.deviceAccount()));
         } catch (Exception unavailable) { return null; }
     }
     private String deviceActionsTitle(){

@@ -54,9 +54,7 @@ android {
 dependencies {
     // Inspect native Clock alarm action method bodies before allowing remote actions.
     implementation("com.android.tools.smali:smali-dexlib2:3.0.10")
-    // Official miuix Android artifact for the settings & diagnostics UI.
-    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.4")
-    // Optional ColorOS presentation; shares the existing settings and host control logic.
+    // ColorOS presentation; shares the existing settings and host control logic.
     implementation("io.github.suqi8.coui.kmp:coui-ui-android:2.1.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     // Provided by the LSPosed framework at runtime. Do not package into the APK.
