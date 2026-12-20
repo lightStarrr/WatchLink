@@ -13,18 +13,69 @@ final class OHealthFeatureAccess implements AutoCloseable,Application.ActivityLi
     private final XposedInterface module;private final ClassLoader loader;private final Application app;private final android.content.SharedPreferences settings;private final OHealthUiBridge owner;
     private final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,15,TimeUnit.SECONDS,new ArrayBlockingQueue<>(4),r->{Thread t=new Thread(r,"WatchLink-health-access");t.setDaemon(true);return t;},new ThreadPoolExecutor.DiscardOldestPolicy());
     private final Handler main=new Handler(Looper.getMainLooper());private final List<XposedInterface.HookHandle> hooks=new ArrayList<>();private volatile boolean closed;private volatile Presence presence;private volatile long lastRefresh;
-    private record Presence(String account,boolean hrv,boolean wrist,boolean nativeStress,Set<String> metrics){}
+    private record Presence(String account,boolean hrv,boolean wrist,boolean nativeStress,boolean osa,Set<String> metrics){}
     OHealthFeatureAccess(XposedInterface m,ClassLoader l,Context a,android.content.SharedPreferences s,OHealthUiBridge o){module=m;loader=l;app=(Application)a;settings=s;owner=o;worker.allowCoreThreadTimeOut(true);}
     private boolean enabled(String key){return !closed&&io.github.watchlink.healthsync.HealthSyncConfig.option(settings,HealthSyncConfig.ENABLED,false)&&io.github.watchlink.healthsync.HealthSyncConfig.option(settings,key,false);}
     void install(Map<String,String> symbols)throws Exception {
-        String ref=symbols.get("DevicesAbility");if(ref!=null){String[] p=ref.split("#");Class<?> ability=Class.forName("com.heytap.health.healthbase.ability.DevicesAbilityEnum",false,loader);Object hrv=ability.getField("HRV").get(null),wrist=ability.getField("WRIST_TEMPERATURE").get(null);
-            hooks.add(HealthSyncHooks.hook(module,Class.forName(p[0],false,loader).getDeclaredMethod(p[1],ability),"healthsync.imported.capability").intercept(chain->{
-                Object result=chain.proceed();Presence data=presence;if(Boolean.TRUE.equals(result)||data==null)return result;
-                try{if(!data.account().equals(owner.account()))return result;Object requested=chain.getArg(0);if(requested==hrv&&enabled(HealthSyncConfig.HRV)&&data.hrv()||requested==wrist&&enabled(HealthSyncConfig.WRIST)&&data.wrist())return true;
-                    if(requested instanceof Enum<?> value && data.metrics().contains(value.name()) && enabled(capabilitySetting(value.name())))return true;}catch(Exception ignored){}return result;
-            }));
+        String ref=symbols.get("DevicesAbility");if(ref!=null){String[] p=ref.split("#");Class<?> ability=Class.forName("com.heytap.health.healthbase.ability.DevicesAbilityEnum",false,loader);
+            Set<String> hooked=new HashSet<>();
+            for(var m:Class.forName(p[0],false,loader).getDeclaredMethods()){
+                if(m.getReturnType()!=boolean.class||m.getParameterCount()!=1||m.getParameterTypes()[0]!=ability||!hooked.add(m.getName()))continue;
+                hooks.add(HealthSyncHooks.hook(module,m,"healthsync.imported.capability."+m.getName()).intercept(chain->capability(chain)));
+            }
         }
+        // OPPO gates the apnea card/report on an account activation state bound to an
+        // OPPO wearable. When synced OSA rows exist, answer that query as active so the
+        // native report reads the local DBOsaResult rows instead of an activation page.
+        try {
+            Class<?> service=Class.forName("com.heytap.health.device_settings.setting.IDeviceSettingService",false,loader);
+            java.lang.reflect.Method query=null;List<java.lang.reflect.Method> queries=new ArrayList<>();
+            for(var m:service.getMethods()){
+                if(m.getReturnType()!=void.class||m.getParameterCount()!=1||!m.getParameterTypes()[0].isInterface())continue;
+                try{m.getParameterTypes()[0].getMethod("onResult",Object.class);queries.add(m);}catch(NoSuchMethodException ignored){}
+            }
+            // Several one-callback settings queries share the same shape; a5 is the account activation one.
+            for(var m:queries)if(m.getName().equals("a5"))query=m;
+            if(query==null&&queries.size()==1)query=queries.get(0);
+            if(query!=null){
+                Class<?> impl=Class.forName("com.heytap.health.settings.watch.DeviceSettingServiceImpl",false,loader);
+                var target=impl.getDeclaredMethod(query.getName(),query.getParameterTypes());
+                hooks.add(HealthSyncHooks.hook(module,target,"healthsync.imported.osa.activation").intercept(chain->{
+                    Presence data=presence;
+                    if(!closed&&data!=null&&enabled(HealthSyncConfig.SLEEP)&&data.osa()){
+                        try{Object callback=chain.getArg(0);HostDatabase.call(callback,"onResult",new Class<?>[]{Object.class},Boolean.TRUE);
+                            ProbeLog.info("HEALTH_SYNC_OSA_ACTIVATION_BRIDGED");return null;}catch(Exception e){ProbeLog.info("HEALTH_SYNC_OSA_ACTIVATION_BRIDGE_FAILED error="+e.getClass().getSimpleName());}
+                    }
+                    return chain.proceed();
+                }));
+                ProbeLog.info("HEALTH_SYNC_OSA_ACTIVATION_HOOKED method="+target.getName());
+            }else ProbeLog.info("HEALTH_SYNC_OSA_ACTIVATION_UNAVAILABLE candidates="+queries.size());
+        } catch(Throwable e){ProbeLog.info("HEALTH_SYNC_OSA_ACTIVATION_UNAVAILABLE error="+e.getClass().getSimpleName());}
         app.registerActivityLifecycleCallbacks(this);refresh(null);
+    }
+    private Object capability(XposedInterface.Chain chain)throws Throwable {
+        Object result=chain.proceed();Presence data=presence;if(Boolean.TRUE.equals(result)||data==null)return result;
+        try{
+            if(!data.account().equals(owner.account()))return result;
+            Object requested=chain.getArg(0);
+            if(requested instanceof Enum<?> value){
+                if(value.name().equals("HRV")&&enabled(HealthSyncConfig.HRV)&&data.hrv())return true;
+                if(value.name().equals("WRIST_TEMPERATURE")&&enabled(HealthSyncConfig.WRIST)&&data.wrist())return true;
+                if(value.name().equals("APNEA")&&enabled(HealthSyncConfig.SLEEP)&&data.osa())return true;
+                if(data.metrics().contains(value.name())&&enabled(capabilitySetting(value.name())))return true;
+            }
+        }catch(Exception ignored){}
+        return result;
+    }
+    private boolean hasOsa(String account){
+        try{
+            long until=System.currentTimeMillis();
+            for(Object row:owner.read(1030,until-366L*86400000,until,account)){
+                if(!account.equals(HostDatabase.call(row,"getSsoid")))continue;
+                if(((Number)HostDatabase.call(row,"getVersion")).intValue()==1)return true;
+            }
+            return false;
+        }catch(Exception e){ProbeLog.info("HEALTH_SYNC_OSA_PRESENCE_FAILED error="+e.getClass().getSimpleName());return false;}
     }
     private void refresh(Activity route){if(closed)return;long now=SystemClock.elapsedRealtime();if(route==null&&now-lastRefresh<30000)return;lastRefresh=now;
         try { worker.execute(()->{try{
@@ -35,7 +86,9 @@ final class OHealthFeatureAccess implements AutoCloseable,Application.ActivityLi
                 if(!own&&((Number)HostDatabase.call(r,"getStressState")).intValue()>0)nativeStress=true;
             }
             if(enabled(HealthSyncConfig.WRIST)){var data=owner.loadWrist();wrist=!data.points().isEmpty()||!data.body().isEmpty()||owner.hasNightWrist();}
-            Presence value=new Presence(uid,hrv,wrist,nativeStress,readMetrics(uid));main.post(()->{try{if(closed||!uid.equals(owner.account()))return;presence=value;
+            boolean osa=enabled(HealthSyncConfig.SLEEP)&&hasOsa(uid);
+            ProbeLog.info("HEALTH_SYNC_CAPABILITY_PRESENCE hrv="+hrv+" wrist="+wrist+" osa="+osa);
+            Presence value=new Presence(uid,hrv,wrist,nativeStress,osa,readMetrics(uid));main.post(()->{try{if(closed||!uid.equals(owner.account()))return;presence=value;
                 if(route!=null&&!route.isFinishing()&&!route.isDestroyed()&&enabled(HealthSyncConfig.HRV)&&value.hrv()&&!value.nativeStress()) {
                     Intent intent=new Intent().setClassName(app.getPackageName(),"com.heytap.health.hrv.hrv.HrvHistoryActivity").putExtra("allDay",true).putExtra("currentDayTime",System.currentTimeMillis());route.startActivity(intent);route.finish();ProbeLog.info("HEALTH_SYNC_HRV_NATIVE_ENTRY_ROUTED");
                 }
