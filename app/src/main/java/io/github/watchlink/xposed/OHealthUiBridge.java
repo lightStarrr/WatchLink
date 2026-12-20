@@ -286,7 +286,11 @@ final class OHealthUiBridge implements AutoCloseable {
         return !found;
     }
     String account() throws Exception {
-        String uid=(String)HostDatabase.call(accountGetter.invoke(null),"getSsoid");
+        // 6.13.2 removed the wallet account helper; reuse the public host facade fallback.
+        if(accountGetter==null)return deviceAccount();
+        Object current=accountGetter.invoke(null);
+        if(current==null)return deviceAccount();
+        String uid=(String)HostDatabase.call(current,"getSsoid");
         if(uid==null||uid.isBlank()||uid.equals("0")||uid.startsWith("com.")) throw new IllegalStateException("OPPO_LOGIN_REQUIRED");
         return uid;
     }

@@ -1163,8 +1163,12 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
             for (boolean x : new boolean[]{true, false}) {
                 Object format = Proxy.newProxyInstance(loader, new Class<?>[]{formatter}, (p, m, args) -> {
                     if (m.getDeclaringClass() == Object.class) return proxyObject(p, m, args);
-                    if (m.getReturnType() != String.class || !Arrays.equals(m.getParameterTypes(), new Class<?>[]{double.class, int.class})) return null;
-                    double v = (Double) args[0];
+                    if (m.getReturnType() != String.class || args == null || args.length != 2) return null;
+                    Class<?>[] parameters = m.getParameterTypes();
+                    double v;
+                    if (parameters[0] == double.class && parameters[1] == int.class) v = (Double) args[0];
+                    else if (parameters[0] == int.class && parameters[1] == double.class) v = (Double) args[1];
+                    else return null;
                     return x
                             ? (f.day && v >= until / 1000.0 ? "24:00" : time((long) (v * 1000), f.day ? "HH:mm" : until - from > 180L * 86400000 ? "M月" : "MM-dd"))
                             : String.format(Locale.getDefault(), "%.1f", v);
