@@ -273,7 +273,11 @@ final class HealthSyncBridge implements AutoCloseable {
     }
     private static boolean historyDone(SharedPreferences prefs,String prefix,io.github.watchlink.healthsync.SyncWindowPlan.Window w,long now) {
         String key=prefix+w.key();
-        if(io.github.watchlink.healthsync.SyncHistory.fresh(prefs.getLong(key+":sourceChecked",0),now))return true;
+        // A sleep history day that was never verified in the target must be retried instead of
+        // resting for RECHECK_MS after a source-only check. Other domains keep the old cadence.
+        boolean sleepHistory=w.key().startsWith("history:sleep-start-v2:");
+        if(io.github.watchlink.healthsync.SyncHistory.fresh(prefs.getLong(key+":sourceChecked",0),now)
+                && (!sleepHistory || prefs.getLong(key+":targetVerified",0)>0))return true;
         if(prefs.getBoolean(key+":split",false)) {
             var halves=w.split();if(!halves.isEmpty()&&halves.stream().allMatch(h->historyDone(prefs,prefix,h,now)))return true;
         }

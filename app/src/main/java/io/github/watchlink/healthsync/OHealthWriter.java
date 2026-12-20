@@ -19,6 +19,7 @@ public final class OHealthWriter {
     private final Context app;
     private OHealthWorkoutFiles workoutFiles;
     private OHealthSleepScore sleepScore;
+    private boolean sleepScoreUnavailable;
     private final HostDatabase db;
     private final Object api;
     private final BooleanSupplier enabled;
@@ -588,14 +589,24 @@ public final class OHealthWriter {
         for (var entry : days.entrySet()) isolated("睡眠日",()->{
             guard(); int date = entry.getKey(); List<SleepTimeline.Night> sessions = entry.getValue();
             // Both native day tables have a user/date key, so an existing other wearable owns that day.
+            // Rows with no device attribution are legacy/unknown records; adopt them to WatchLink
+            // so historical Huawei sleep can replace them (still never touching a named other device).
+            boolean adoptUnassigned = false;
             for (String table : List.of("DBSleepDataStatTable", "DBSleepDayStat")) {
                 try (Cursor c = db.query("SELECT device_unique_id FROM " + table + " WHERE ssoid=? AND date=?", account, Integer.toString(date))) {
-                    while (c.moveToNext()) if (!device.equals(c.getString(0))) {
-                        ProbeLog.info("HEALTH_SYNC_SLEEP_OTHER_DEVICE date="+date+" table="+table+" owner="+c.getString(0));
-                        throw new IllegalStateException("SLEEP_DAY_OWNED_BY_OTHER_DEVICE");
+                    while (c.moveToNext()) {
+                        String owner = c.getString(0);
+                        if (owner == null) owner = "";
+                        if (device.equals(owner)) continue;
+                        if (!owner.isEmpty()) {
+                            ProbeLog.info("HEALTH_SYNC_SLEEP_OTHER_DEVICE date="+date+" table="+table+" owner="+owner);
+                            throw new IllegalStateException("SLEEP_DAY_OWNED_BY_OTHER_DEVICE");
+                        }
+                        adoptUnassigned = true;
                     }
                 }
             }
+            if (adoptUnassigned) adoptUnassignedSleep(date, sessions);
             reconcileSleepMinutes(sessions);
             List<Object> pending = new ArrayList<>();
             for (var night : sessions) for (SyncRecord stage : night.stages()) {
@@ -620,6 +631,41 @@ public final class OHealthWriter {
             verifySleepMinutes(sessions);
             writeSleepDay(date,sessions);
         });
+    }
+    /** Take over legacy sleep rows that carry no device id. A named other wearable is never touched. */
+    private void adoptUnassignedSleep(int date, List<SleepTimeline.Night> sessions) throws Exception {
+        long from = sessions.get(0).start(), until = sessions.get(sessions.size() - 1).end();
+        int[] adopted = new int[2];
+        int[] minutes = new int[1];
+        inRoomTransaction(()->{
+            for (int i = 0; i < 2; i++) {
+                String table = i == 0 ? "DBSleepDataStatTable" : "DBSleepDayStat";
+                boolean mine = false;
+                try (Cursor c = db.query("SELECT 1 FROM " + table + " WHERE ssoid=? AND date=? AND device_unique_id=?",
+                        account, Integer.toString(date), device)) { mine = c.moveToFirst(); }
+                if (mine) {
+                    // Our own row already exists; drop the unattributed duplicate.
+                    adopted[i] = db.execute("DELETE FROM " + table + " WHERE ssoid=? AND date=? AND (device_unique_id IS NULL OR device_unique_id='')",
+                            account, Integer.toString(date));
+                } else {
+                    adopted[i] = db.execute("UPDATE " + table + " SET device_unique_id=? WHERE ssoid=? AND date=? AND (device_unique_id IS NULL OR device_unique_id='')",
+                            device, account, Integer.toString(date));
+                }
+            }
+            boolean mineMinutes = false;
+            try (Cursor c = db.query("SELECT 1 FROM DBSleepTable WHERE ssoid=? AND device_unique_id=? AND sleep_type=0 AND start_time>=? AND start_time<? LIMIT 1",
+                    account, device, Long.toString(from), Long.toString(until))) { mineMinutes = c.moveToFirst(); }
+            if (mineMinutes) {
+                minutes[0] = db.execute("DELETE FROM DBSleepTable WHERE ssoid=? AND sleep_type=0 AND (device_unique_id IS NULL OR device_unique_id='') AND start_time>=? AND start_time<?",
+                        account, Long.toString(from), Long.toString(until));
+            } else {
+                minutes[0] = db.execute("UPDATE DBSleepTable SET device_unique_id=? WHERE ssoid=? AND sleep_type=0 AND (device_unique_id IS NULL OR device_unique_id='') AND start_time>=? AND start_time<?",
+                        device, account, Long.toString(from), Long.toString(until));
+            }
+        });
+        ProbeLog.info("HEALTH_SYNC_SLEEP_LEGACY_ADOPTED date=" + date + " dataStat=" + adopted[0]
+                + " dayStat=" + adopted[1] + " minuteRows=" + minutes[0]);
+        guard();
     }
     private void reconcileSleepMinutes(List<SleepTimeline.Night> nights) throws Exception {
         // A report can span the next day's boundary. Its tail does not belong to a
@@ -677,11 +723,22 @@ public final class OHealthWriter {
         if(planSame)try(Cursor c=db.query("SELECT sleep_score FROM DBSleepDataStatTable WHERE ssoid=? AND device_unique_id=? AND date=?",account,device,Integer.toString(date))) {
             if(c.moveToFirst()&&!c.isNull(0))score=c.getInt(0);
         }
-        if(score<=0) {
-            if(sleepScore==null)sleepScore=new OHealthSleepScore(loader,api,account,io.github.watchlink.xposed.OHealthSymbolResolver.resolve(app));
-            score=sleepScore.calculate(sessions,date,db,account,device);
-            guard();
-            ProbeLog.info("HEALTH_SYNC_SLEEP_SCORE_COMPUTED available="+(score>0));
+        if(score<=0 && !sleepScoreUnavailable) {
+            if(sleepScore==null)try {
+                sleepScore=new OHealthSleepScore(loader,api,account,io.github.watchlink.xposed.OHealthSymbolResolver.resolve(app));
+            } catch (Exception error) {
+                Throwable cause=error; while(cause.getCause()!=null)cause=cause.getCause();
+                if(!"SLEEP_SCORE_ALGORITHM_UNAVAILABLE".equals(cause.getMessage()))throw error;
+                // OPPO 6.13.2 removed the scored JNI entry point. Still sync the sleep
+                // timeline and leave the score absent rather than discarding the whole day.
+                sleepScoreUnavailable=true;
+                ProbeLog.info("HEALTH_SYNC_SLEEP_SCORE_UNAVAILABLE");
+            }
+            if(sleepScore!=null) {
+                score=sleepScore.calculate(sessions,date,db,account,device);
+                guard();
+                ProbeLog.info("HEALTH_SYNC_SLEEP_SCORE_COMPUTED available="+(score>0));
+            }
         }
         Object day=type(MODEL+"sleepdaystat.SleepDayStat").getConstructor(String.class,String.class,int.class,long.class,long.class,
                 int.class,int.class,int.class,int.class,int.class,int.class,boolean.class,int.class,type(MODEL+"sleepdaystat.SleepMainData"),
@@ -890,7 +947,8 @@ public final class OHealthWriter {
         LocalDate day=LocalDate.of(date/10000,date/100%100,date%100);ZoneId zone=ZoneId.of(hr.zone());
         long from=day.atStartOfDay(zone).toInstant().toEpochMilli(),until=day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
         // 1071 has no source key. Preserve days containing another device's sleep report.
-        try(Cursor c=db.query("SELECT 1 FROM DBSleepIndex WHERE ssoid=? AND device_unique_id<>? AND data_created_timestamp>=? AND data_created_timestamp<? LIMIT 1",account,device,Long.toString(from),Long.toString(until))) {if(c.moveToFirst())return;}
+        // Unattributed legacy rows are not another wearable and no longer block the day summary.
+        try(Cursor c=db.query("SELECT 1 FROM DBSleepIndex WHERE ssoid=? AND device_unique_id<>? AND device_unique_id IS NOT NULL AND device_unique_id<>'' AND data_created_timestamp>=? AND data_created_timestamp<? LIMIT 1",account,device,Long.toString(from),Long.toString(until))) {if(c.moveToFirst())return;}
         if(sleepHeartMatches(date,hr)){unchanged++;return;}
         // Native StatSleepHeartRate treats a missing baseline (0) as an abnormal threshold.
         // Write the verified schema row with an absent baseline and no invented warning.
