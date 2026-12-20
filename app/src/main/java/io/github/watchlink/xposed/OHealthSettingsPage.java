@@ -163,12 +163,6 @@ final class OHealthSettingsPage {
             barLp.gravity=android.view.Gravity.TOP;
             barLp.topMargin=inset+barTopGap;
             parent.addView(bar,barLp);
-            Runnable applyClip=()->{
-                int height=recycler.getHeight();
-                if(height>0)recycler.setClipBounds(new android.graphics.Rect(0,Math.min(inset+barTopGap,height),recycler.getWidth(),height));
-            };
-            recycler.post(applyClip);
-            recycler.addOnLayoutChangeListener((v,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->applyClip.run());
             return true;
         }catch(Exception|LinkageError ignored){return false;}
     }
