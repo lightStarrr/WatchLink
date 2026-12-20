@@ -14,7 +14,7 @@ public final class OHealthSymbolResolver {
     static Map<String,String> cached(android.content.Context app){
         var info=app.getApplicationInfo();List<String> sources=new ArrayList<>();sources.add(info.sourceDir);if(info.splitSourceDirs!=null)sources.addAll(List.of(info.splitSourceDirs));
         var cache=new ApkSymbolCache(app,"ohealth_ui");
-        for(int version=25;version>=10;version--){
+        for(int version=26;version>=10;version--){
             var result=cache.read(ApkSymbolCache.fingerprint("ohealth-ui-v"+version,sources.toArray(new String[0])));
             if(!result.isEmpty())return available(result);
         }
@@ -25,12 +25,14 @@ public final class OHealthSymbolResolver {
         return resolve(new ApkSymbolCache(app,"ohealth_ui"),sources.toArray(new String[0]));
     }
     public static Map<String,String> resolve(ApkSymbolCache cache,String... sources) throws Exception {
-        String fp=ApkSymbolCache.fingerprint("ohealth-ui-v25",sources);
+        String fp=ApkSymbolCache.fingerprint("ohealth-ui-v26",sources);
         Map<String,String> cached=cache==null?Map.of():cache.read(fp);
         if(cached.keySet().containsAll(REQUIRED)&&DEVICE_TAGS.stream().allMatch(t->cached.containsKey("DeviceMenu:"+t)&&(t.equals("DeviceInfoItem")||cached.containsKey("DeviceIcon:"+t)))) return available(cached);
         Map<String,Set<String>> candidates=new HashMap<>();
         Map<String,Set<String>> icons=new HashMap<>();
         Map<String,com.android.tools.smali.dexlib2.iface.ClassDef> homeClasses=new HashMap<>();
+        Map<String,Map<String,String>> ecgBoolSetters=new HashMap<>();
+        List<String[]> pendingEcgStyle=new ArrayList<>();
         OHealthPanelSymbols panelSymbols=new OHealthPanelSymbols();
         for(String tag:REQUIRED) candidates.put(tag,new HashSet<>());
         for(String tag:DEVICE_TAGS)candidates.put("DeviceMenu:"+tag,new HashSet<>());
@@ -45,6 +47,16 @@ public final class OHealthSymbolResolver {
                         panelSymbols.collect(cls);
                         OHealthEcgSymbols.collect(cls,candidates);
                         OHealthPhoneSymbols.collect(cls,candidates);
+                        // OPPO 6.13.2 styles the ECG preview through IsNeedOffsets(false)
+                        // instead of writing a boolean field directly from HealthServiceImpl.
+                        if(cls.getType().equals("Lcom/heytap/health/core/widget/charts/EcgLineChart;"))for(var setter:cls.getMethods())
+                            if(setter.getImplementation()!=null&&setter.getParameterTypes().equals(List.of("Z"))&&setter.getReturnType().equals("V")){
+                                Set<String> fields=new HashSet<>();
+                                for(var ins:setter.getImplementation().getInstructions())if(ins.getOpcode()==com.android.tools.smali.dexlib2.Opcode.IPUT_BOOLEAN
+                                        &&ins instanceof ReferenceInstruction ref&&ref.getReference() instanceof com.android.tools.smali.dexlib2.iface.reference.FieldReference field
+                                        &&field.getDefiningClass().equals(cls.getType()))fields.add(field.getName());
+                                if(fields.size()==1)ecgBoolSetters.computeIfAbsent(cls.getType(),k->new HashMap<>()).put(setter.getName(),fields.iterator().next());
+                            }
                         if(cls.getType().equals("Lcom/heytap/health/sleepcheck/jni/SleepAnalysisAlgorithm;"))
                             for(var m:cls.getMethods())if((m.getAccessFlags()&0x108)==0x108
                                     &&m.getReturnType().equals("Lcom/heytap/health/sleepcheck/result/SleepCheckAndSleepScoreResult;")
@@ -149,12 +161,18 @@ public final class OHealthSymbolResolver {
                         // and configures axes/drag; resolve its border flag without naming R8 fields.
                         if(cls.getType().equals("Lcom/heytap/health/export/HealthServiceImpl;"))for(var m:cls.getMethods())
                             if(m.getParameterTypes().equals(List.of("Lcom/heytap/health/core/widget/charts/EcgLineChart;"))&&m.getReturnType().equals("V")&&m.getImplementation()!=null){
-                                boolean drag=false,axis=false;Set<String> flags=new HashSet<>();
+                                boolean drag=false,axis=false;Set<String> flags=new HashSet<>();List<String> boolSetters=new ArrayList<>();
                                 for(var ins:m.getImplementation().getInstructions())if(ins instanceof ReferenceInstruction ref){
-                                    if(ref.getReference() instanceof MethodReference call){drag|=call.getName().equals("setDragEnabled");axis|=call.getName().equals("setYAxisMinimum");}
+                                    if(ref.getReference() instanceof MethodReference call){
+                                        drag|=call.getName().equals("setDragEnabled");axis|=call.getName().equals("setYAxisMinimum");
+                                        if(call.getDefiningClass().equals("Lcom/heytap/health/core/widget/charts/EcgLineChart;")
+                                                &&call.getParameterTypes().equals(List.of("Z"))&&call.getReturnType().equals("V"))boolSetters.add(call.getName());
+                                    }
                                     if(ins.getOpcode()==com.android.tools.smali.dexlib2.Opcode.IPUT_BOOLEAN&&ref.getReference() instanceof com.android.tools.smali.dexlib2.iface.reference.FieldReference field&&field.getDefiningClass().equals("Lcom/heytap/health/core/widget/charts/EcgLineChart;"))flags.add(field.getName());
                                 }
                                 if(drag&&axis&&flags.size()==1){candidates.get("EcgPreviewBorder").add(flags.iterator().next());candidates.get("EcgPreviewStyle").add("com.heytap.health.export.HealthServiceImpl#"+m.getName());}
+                                else if(drag&&axis&&flags.isEmpty()&&!boolSetters.isEmpty())
+                                    pendingEcgStyle.add(new String[]{m.getName(),String.join(",",new LinkedHashSet<>(boolSetters))});
                             }
                         Set<String> fields=new HashSet<>(); for(var field:cls.getFields()) {
                             fields.add(field.getType());
@@ -183,6 +201,10 @@ public final class OHealthSymbolResolver {
                 }
             }
         }
+        for(String[] pending:pendingEcgStyle)for(String setter:pending[1].split(",")) {
+            String field=ecgBoolSetters.getOrDefault("Lcom/heytap/health/core/widget/charts/EcgLineChart;",Map.of()).get(setter);
+            if(field!=null){candidates.get("EcgPreviewBorder").add(field);candidates.get("EcgPreviewStyle").add("com.heytap.health.export.HealthServiceImpl#"+pending[0]);break;}
+        }
         if(candidates.get("WristTemperatureCard").size()==1&&candidates.get("HRVCard").size()==1) {
             var wrist=homeClasses.get(candidates.get("WristTemperatureCard").iterator().next());
             var hrv=homeClasses.get(candidates.get("HRVCard").iterator().next());
@@ -192,13 +214,26 @@ public final class OHealthSymbolResolver {
                 var base=homeClasses.get(baseName);
                 if(base!=null) {
                     candidates.get("HomeBaseCard").add(baseName);
+                    Set<String> binds=new LinkedHashSet<>();
                     for(var m:base.getMethods())if(m.getReturnType().equals("V")) {
-                        if(m.getParameterTypes().equals(HOME_BIND_ARGS))candidates.get("HomeBaseCardBind").add(m.getName());
+                        if(m.getParameterTypes().equals(HOME_BIND_ARGS))binds.add(m.getName());
                         if(m.getParameterTypes().isEmpty()&&(m.getAccessFlags()&(1|8|1024))==(1|1024))candidates.get("HomeBaseCardRefresh").add(m.getName());
                     }
+                    List<com.android.tools.smali.dexlib2.iface.ClassDef> cards=new ArrayList<>();
                     for(var c:homeClasses.values())if(c.getType().startsWith("Lcom/heytap/health/main/card/")&&!c.getType().contains("$")
-                            &&(c.getAccessFlags()&1024)==0&&base.getType().equals(c.getSuperclass()))
+                            &&(c.getAccessFlags()&1024)==0&&base.getType().equals(c.getSuperclass())) {
                         candidates.get("HomeCardClasses").add(c.getType().substring(1,c.getType().length()-1).replace('/','.'));
+                        cards.add(c);
+                    }
+                    // 6.13.2 exposes bind/mode overloads with the same ViewHolder signature;
+                    // the real bind method is the one overridden by the home cards.
+                    if(binds.size()==1)candidates.get("HomeBaseCardBind").add(binds.iterator().next());
+                    else if(!binds.isEmpty()){String chosen=null;int best=-1;
+                        for(String name:binds){int count=0;for(var c:cards)for(var m:c.getMethods())
+                            if(m.getName().equals(name)&&m.getParameterTypes().equals(HOME_BIND_ARGS)){count++;break;}
+                            if(count>best){best=count;chosen=name;}}
+                        if(chosen!=null)candidates.get("HomeBaseCardBind").add(chosen);
+                    }
                 }
             }
         }
