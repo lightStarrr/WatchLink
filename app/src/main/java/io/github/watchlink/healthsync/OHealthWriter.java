@@ -83,6 +83,7 @@ public final class OHealthWriter {
         isolated("活动",()->{activityMinutes(records,batch.from(),batch.until());writeKind(records,SyncRecord.ACTIVITY);verifyActivity(records,batch.from(),batch.until());});
         for(int kind:new int[]{SyncRecord.HEART,SyncRecord.OXYGEN,SyncRecord.STRESS})isolated(kind==SyncRecord.HEART?"心率":kind==SyncRecord.OXYGEN?"血氧":"压力",()->{if(kind==SyncRecord.HEART&&records.stream().anyMatch(r->r.kind()==SyncRecord.HEART))retireLegacyRestingHeartRate(batch.from(),batch.until());writeKind(records,kind);});
         isolated("睡眠",()->{nights.addAll(SleepTimeline.normalize(records));if(!nights.isEmpty())sleep(nights);sleepVitals(records,nights);});
+        isolated("睡眠呼吸暂停",()->osa(records));
         isolated("HRV",()->{
             var imported = HrvImport.write(records, this::hrvOwnedByOtherDevice, this::writeHrvSamples);
             skipped += imported.skipped();
@@ -589,7 +590,10 @@ public final class OHealthWriter {
             // Both native day tables have a user/date key, so an existing other wearable owns that day.
             for (String table : List.of("DBSleepDataStatTable", "DBSleepDayStat")) {
                 try (Cursor c = db.query("SELECT device_unique_id FROM " + table + " WHERE ssoid=? AND date=?", account, Integer.toString(date))) {
-                    while (c.moveToNext()) if (!device.equals(c.getString(0))) throw new IllegalStateException("SLEEP_DAY_OWNED_BY_OTHER_DEVICE");
+                    while (c.moveToNext()) if (!device.equals(c.getString(0))) {
+                        ProbeLog.info("HEALTH_SYNC_SLEEP_OTHER_DEVICE date="+date+" table="+table+" owner="+c.getString(0));
+                        throw new IllegalStateException("SLEEP_DAY_OWNED_BY_OTHER_DEVICE");
+                    }
                 }
             }
             reconcileSleepMinutes(sessions);
@@ -837,6 +841,44 @@ public final class OHealthWriter {
 
         }
         if(!byEnd.isEmpty())ProbeLog.info("HEALTH_SYNC_SLEEP_VITALS_VERIFIED sessions="+byEnd.size()+" days="+mainNights.size());
+    }
+    /** Huawei OSA_LEVEL 1..4 maps to OPPO DBOsaResult osa_level 0..3; one version-1 row per sleep day. */
+    private void osa(List<SyncRecord> records) throws Exception {
+        Map<Integer,SyncRecord> days=new TreeMap<>();
+        for(var r:records)if(r.kind()==SyncRecord.OSA) {
+            LocalDate day=SleepTimeline.day(r.start(),ZoneId.of(r.zone()));
+            int date=day.getYear()*10000+day.getMonthValue()*100+day.getDayOfMonth();
+            SyncRecord old=days.get(date);
+            if(old==null||r.start()>=old.start())days.put(date,r);
+        }
+        for(var e:days.entrySet()){guard();writeOsa(e.getKey(),e.getValue());}
+        if(!days.isEmpty())ProbeLog.info("HEALTH_SYNC_OSA_WRITTEN days="+days.size());
+    }
+    private void writeOsa(int date,SyncRecord r)throws Exception {
+        int level=(int)r.value();
+        if(osaMatches(date,level)){unchanged++;return;}
+        String zone=ZoneId.of(r.zone()).getId();
+        Object bean=fresh("snore.OsaResultBean");
+        set(bean,"setSsoid",account);set(bean,"setDate",date);set(bean,"setTimezone",zone);
+        HostDatabase.call(bean,"setOsaLevel",new Class<?>[]{byte.class},(byte)level);
+        set(bean,"setVersion",1);set(bean,"setFromType",0);set(bean,"setSyncStatus",0);
+        set(bean,"setRecordTimeInterval",new ArrayList<>());
+        set(bean,"setOsaFeature",new ArrayList<>());
+        // OsaResultStore persists this nested row before the parent; a null bean would abort the insert.
+        Object snore=fresh("snore.SnoreResultBean");
+        set(snore,"setSsoid",account);set(snore,"setDate",date);set(snore,"setTimezone",zone);
+        HostDatabase.call(bean,"setSnoreResultBean",new Class<?>[]{type(MODEL+"snore.SnoreResultBean")},snore);
+        insert(1030,List.of(bean));
+        if(!osaMatches(date,level))throw new IllegalStateException("OSA_READBACK_MISMATCH");
+        inserted++;
+    }
+    private boolean osaMatches(int date,int level)throws Exception {
+        try(Cursor c=db.query("SELECT osa_level,version,from_type FROM DBOsaResult WHERE ssoid=? AND date=? AND version=1",account,Integer.toString(date))) {
+            if(!c.moveToFirst())return false;
+            boolean same=c.getInt(0)==level&&c.getInt(1)==1&&c.getInt(2)==0;
+            if(c.moveToNext())throw new IllegalStateException("NATIVE_RECORD_AMBIGUOUS");
+            return same;
+        }
     }
     private boolean sleepIndexMatches(long end,long[] expected)throws Exception {
         try(Cursor c=db.query("SELECT avg_sleep_heart_rate,sleep_heart_rate_range_low,sleep_heart_rate_range_high,avg_sleep_spo2,basal_breathe FROM DBSleepIndex WHERE ssoid=? AND device_unique_id=? AND data_created_timestamp=?",account,device,Long.toString(end))) {

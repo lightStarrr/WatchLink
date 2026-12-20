@@ -22,6 +22,20 @@ public class HealthSyncModelTest {
         assertEquals(20, sessions.get(1).sleepMinutes());
     }
 
+    @Test public void containedSleepReportKeepsOuterNightWindowAndOsaLevelIsBounded() {
+        long hour = 3600000, start = 20 * hour;
+        SyncRecord main = new SyncRecord(SyncRecord.SLEEP_WINDOW, start, start + 10 * hour, 0, 0, 0, 0, "Asia/Shanghai");
+        SyncRecord nested = new SyncRecord(SyncRecord.SLEEP_WINDOW, start + hour, start + 2 * hour, 0, 0, 0, 0, "Asia/Shanghai");
+        SyncRecord stage = new SyncRecord(SyncRecord.SLEEP, start + hour, start + 2 * hour, 3, 0, 0, 0, "Asia/Shanghai");
+        var nights = SleepTimeline.normalize(List.of(main, nested, stage));
+        assertEquals(1, nights.size());
+        assertEquals(start + 10 * hour, nights.get(0).end());
+        long osaStart = start + 9 * hour;
+        assertEquals(3, new SyncRecord(SyncRecord.OSA, osaStart, osaStart + 1, 3, 0, 0, 0, "Asia/Shanghai").value());
+        assertThrows(IllegalArgumentException.class,
+                () -> new SyncRecord(SyncRecord.OSA, osaStart, osaStart + 1, 4, 0, 0, 0, "Asia/Shanghai"));
+    }
+
     private static final String SOURCE = "a".repeat(64);
     private static long at(String value) { return Instant.parse(value).toEpochMilli(); }
     private static SyncRecord stage(long start, long end, int value) {

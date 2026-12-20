@@ -60,6 +60,10 @@ public final class HuaweiHealthReader {
                     +" AND sync_status!=2 AND start_time>0 AND start_time<?",Long.toString(System.currentTimeMillis()))) {
                 if(c.moveToFirst()&&!c.isNull(0))earliest=c.getLong(0);
             }
+            if(bit==SyncRecord.SLEEP)try(Cursor c=db.query("SELECT MIN(start_time) FROM sample_point_health WHERE "+scope
+                    +" AND type_id=500002847 AND sync_status!=2 AND unit_id=0 AND start_time>0 AND start_time<?",Long.toString(System.currentTimeMillis()))) {
+                if(c.moveToFirst()&&!c.isNull(0)){long osa=c.getLong(0);if(osa>0&&(earliest==0||osa<earliest))earliest=osa;}
+            }
             if(bit==SyncRecord.ACTIVITY)try(Cursor c=db.query("SELECT MIN(date) FROM hihealth_stat_day WHERE user_id=? AND hihealth_type=0 AND date>=19700101 AND value>0 AND stat_type IN (40002,40004,40003)",Long.toString(id.user()))) {
                 if(c.moveToFirst()&&!c.isNull(0)) {
                     long day=LocalDate.parse(c.getString(0),DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
@@ -138,8 +142,18 @@ public final class HuaweiHealthReader {
             }
         }
         if ((mask & (1 << SyncRecord.SLEEP)) != 0) {
+            osa(rows, scoped, from, until);
             readSleep(rows, sleepReports, scoped, new SleepSourceWindow(from, until, now, ZoneId.systemDefault()));
-            var nights=SleepTimeline.normalize(rows);List<SyncRecord> vitals=new ArrayList<>();
+            List<SleepTimeline.Night> nights;
+            try { nights=SleepTimeline.normalize(rows); }
+            catch(IllegalArgumentException overlap) {
+                if(!"OVERLAPPING_SLEEP_WINDOWS".equals(overlap.getMessage())) throw overlap;
+                StringBuilder detail=new StringBuilder();
+                for(var r:rows) if(r.kind()==SyncRecord.SLEEP_WINDOW) detail.append(r.start()).append('-').append(r.end()).append('@').append(r.zone()).append(',');
+                io.github.watchlink.alarm.probe.ProbeLog.info("HEALTH_SYNC_SLEEP_WINDOWS_OVERLAP windows="+detail);
+                throw overlap;
+            }
+            List<SyncRecord> vitals=new ArrayList<>();
             Class<?> dictionary=Class.forName("com.huawei.hihealth.dictionary.utils.DicDataTypeUtil$DataType",false,loader);
             int hrv=((Number)HostDatabase.call(dictionary.getField("HEART_RATE_VARIABILITY_RMSSD").get(null),"value")).intValue();
             // Read observed extrema one night at a time, never a 7-day combined point batch.
@@ -204,6 +218,31 @@ public final class HuaweiHealthReader {
                 add(rows, new SyncRecord(SyncRecord.BREATH, row.start(), row.end(), Math.round(breath * 10),
                         0, 0, 0, row.zone()));
         }
+    }
+
+    /** Health 17 dictionary OBSTRUCTIVE_SLEEP_APNEA: OSA_LEVEL 1..4 = normal/mild/moderate/severe.
+     * OPPO DBOsaResult uses 0..3 for the same grades and one row per sleep day. */
+    private void osa(List<SyncRecord> rows,String scoped,long from,long until)throws Exception {
+        Map<Integer,SyncRecord> days=new TreeMap<>();
+        try(Cursor c=db.query("SELECT start_time,value,unit_id,timeZone FROM sample_point_health WHERE"+scoped
+                +" AND type_id=500002847 AND sync_status!=2 AND unit_id=0 AND start_time>=? AND start_time<? ORDER BY start_time,modified_time",
+                Long.toString(from),Long.toString(until))) {
+            int count=0;
+            while(c.moveToNext()) {
+                if(++count>SyncBatch.MAX_RECORDS)throw new IllegalStateException("SOURCE_WINDOW_TOO_LARGE");
+                double raw=c.getDouble(1);
+                if(!Double.isFinite(raw)||raw!=Math.rint(raw))continue;
+                int level=(int)raw;
+                if(level<1||level>4)continue;
+                String zone=zone(c.getString(3));
+                long start=c.getLong(0);
+                LocalDate day=SleepTimeline.day(start,ZoneId.of(zone));
+                int date=day.getYear()*10000+day.getMonthValue()*100+day.getDayOfMonth();
+                days.put(date,new SyncRecord(SyncRecord.OSA,start,start+1,level-1,0,0,0,zone));
+            }
+        }
+        for(var r:days.values())add(rows,r);
+        io.github.watchlink.alarm.probe.ProbeLog.info("HEALTH_SYNC_OSA_READ days="+days.size());
     }
 
     private Identity identity(String account,String mac)throws Exception {

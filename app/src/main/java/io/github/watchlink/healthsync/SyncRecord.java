@@ -5,9 +5,9 @@ import java.time.ZoneId;
 /** Numeric, normalized data only. Identifiers are scoped hashes, never account names or MACs. */
 public record SyncRecord(int kind, long start, long end, long value, long distance,
                          long calories, int mode, String zone) {
-    public static final int ACTIVITY = 1, HEART = 2, OXYGEN = 3, STRESS = 4, SLEEP = 5, BREATH = 6, SLEEP_WINDOW = 7, HRV = 8, WRIST = 11, ACTIVITY_MINUTE = 12, SLEEP_HEART = 13, SLEEP_OXYGEN = 14, SLEEP_HRV = 15, WRIST_NIGHT = 17, BODY_TEMPERATURE = 18;
+    public static final int ACTIVITY = 1, HEART = 2, OXYGEN = 3, STRESS = 4, SLEEP = 5, BREATH = 6, SLEEP_WINDOW = 7, HRV = 8, WRIST = 11, ACTIVITY_MINUTE = 12, SLEEP_HEART = 13, SLEEP_OXYGEN = 14, SLEEP_HRV = 15, WRIST_NIGHT = 17, BODY_TEMPERATURE = 18, OSA = 19;
     public SyncRecord {
-        if (kind < ACTIVITY || (kind > HRV && kind != WRIST && kind != ACTIVITY_MINUTE && kind != SLEEP_HEART && kind != SLEEP_OXYGEN && kind != SLEEP_HRV && kind != WRIST_NIGHT && kind != BODY_TEMPERATURE) || start <= 0 || end <= start
+        if (kind < ACTIVITY || (kind > HRV && kind != WRIST && kind != ACTIVITY_MINUTE && kind != SLEEP_HEART && kind != SLEEP_OXYGEN && kind != SLEEP_HRV && kind != WRIST_NIGHT && kind != BODY_TEMPERATURE && kind != OSA) || start <= 0 || end <= start
                 || end - start > 2L * 86400000 || zone == null || zone.length() > 80)
             throw new IllegalArgumentException("INVALID_RECORD");
         ZoneId.of(zone);
@@ -26,6 +26,7 @@ public record SyncRecord(int kind, long start, long end, long value, long distan
             case WRIST_NIGHT -> value>=2000&&value<=4200&&distance>=2000&&distance<=4200&&calories==0&&mode==0;
             case WRIST -> value>=2000&&value<=4200&&mode==0;
             case BODY_TEMPERATURE -> value>0&&value<10000&&distance==0&&calories==0&&mode==0;
+            case OSA -> value>=0&&value<=3&&distance==0&&calories==0&&mode==0;
             case HRV -> value > 0 && value <= 200 && mode == 0;
             case SLEEP_WINDOW -> value == 0 && end-start <= 86400000;
             default -> false;

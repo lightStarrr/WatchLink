@@ -39,8 +39,15 @@ public final class SleepTimeline {
         List<SyncRecord> stages = records.stream().filter(r -> r.kind() == SyncRecord.SLEEP)
                 .distinct().sorted(Comparator.comparingLong(SyncRecord::start).thenComparingLong(SyncRecord::end)).collect(java.util.stream.Collectors.toList());
         List<SyncRecord> windows = records.stream().filter(r -> r.kind()==SyncRecord.SLEEP_WINDOW)
-                .distinct().sorted(Comparator.comparingLong(SyncRecord::start)).collect(java.util.stream.Collectors.toList());
+                .distinct().sorted(Comparator.comparingLong(SyncRecord::start)
+                        .thenComparing(Comparator.comparingLong(SyncRecord::end).reversed()))
+                .collect(java.util.stream.Collectors.toList());
         if(!windows.isEmpty()) {
+            // Huawei can keep a shorter report inside the main night window. It adds no
+            // independent sleep time and must not be mistaken for an overlapping session.
+            List<SyncRecord> outer=new ArrayList<>(); long coveredEnd=Long.MIN_VALUE;
+            for(SyncRecord w:windows){ if(w.end()<=coveredEnd) continue; outer.add(w); coveredEnd=w.end(); }
+            windows=outer;
             List<Night> nights=new ArrayList<>(); long previousEnd=0;
             for(SyncRecord window:windows) {
                 if(window.start()<previousEnd) throw new IllegalArgumentException("OVERLAPPING_SLEEP_WINDOWS");

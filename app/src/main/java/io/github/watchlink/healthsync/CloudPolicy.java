@@ -21,6 +21,7 @@ public final class CloudPolicy {
         new Table("DBSleepIndex","data_created_timestamp","device_unique_id",false,true),new Table("DBSleepHeartRateStat","date","",true,false),
         new Table("DBPhysicalMentalStatus","start_timestamp","data_client",false,false),new Table("DBPhysicalMentalStat","date","data_client",true,false),
         new Table("DBWristTemperature","start_timestamp","data_client",false,false),new Table("DBWristTemperatureStat","date","data_client",true,false),
+        new Table("DBOsaResult","date","",true,true),
         new Table("DBWeightBodyFatTable","measurement_timestamp","device_unique_id",false,false),new Table("DBECGRecord","start_time_stamp","device_unique_id",false,false));
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
     private static final Set<String> MERGED = new HashSet<>();
@@ -77,6 +78,12 @@ public final class CloudPolicy {
         for (var night : SleepTimeline.normalize(batch.records())) {
             for (String table : SLEEP_DAY_TABLES)
                 result.add(new Range(account, table, night.start(), night.end(), night.dateKey(), night.dateKey(), batch.source()));
+        }
+        // The OSA writer keys DBOsaResult by OPPO's 20:00-based sleep day.
+        for (var r : batch.records()) if (r.kind() == SyncRecord.OSA) {
+            LocalDate day = SleepTimeline.day(r.start(), ZoneId.of(r.zone()));
+            int date = day.getYear()*10000 + day.getMonthValue()*100 + day.getDayOfMonth();
+            result.add(new Range(account, "DBOsaResult", r.start(), r.end(), date, date, batch.source()));
         }
         for(var r:batch.records()){
             String[] tables=switch(r.kind()){

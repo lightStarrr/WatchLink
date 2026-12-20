@@ -334,7 +334,7 @@ final class HealthSyncBridge implements AutoCloseable {
                 "sample_point", "sample_point_health", "sample_point_health_stress", "sample_session_core",
                 "sample_sequence", "hihealth_stat_day"}
                 : new String[]{"DBHeartRate", "DBBloodOxygenSaturation", "DBStressTable", "DBSportDataStat",
-                "DBSleepTable", "DBSleepDataStatTable", "DBBreathRate", "DBSleepDayStat", "DBSleepIndex"};
+                "DBSleepTable", "DBSleepDataStatTable", "DBBreathRate", "DBSleepDayStat", "DBSleepIndex", "DBOsaResult"};
         for (String table : tables) {
             StringBuilder columns = new StringBuilder();
             try (Cursor c = db.query("PRAGMA table_info(" + table + ")")) {
