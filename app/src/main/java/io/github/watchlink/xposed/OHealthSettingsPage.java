@@ -6,8 +6,10 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Gravity;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.lang.reflect.*;
 import java.util.function.BiConsumer;
@@ -43,6 +45,60 @@ final class OHealthSettingsPage {
         this.host=host;this.fragment=fragment;this.screen=screen;loader=host.getClassLoader();
     }
     final java.util.List<Row> appRows=new java.util.ArrayList<>();
+    static final class Loading {
+        private View view;
+        private boolean hidden;
+        void hide(){
+            hidden=true;
+            try{if(view!=null&&view.getParent() instanceof ViewGroup p)p.removeView(view);}catch(Exception ignored){}
+        }
+    }
+    Loading showLoading(){
+        Loading handle=new Loading();
+        View decor=host.getWindow().getDecorView();
+        int[] tries={0};
+        Runnable[] attempt=new Runnable[1];
+        attempt[0]=()->{
+            if(host.isDestroyed()||host.isFinishing()||handle.hidden)return;
+            try{
+                Object view=type("androidx.fragment.app.Fragment").getMethod("getView").invoke(fragment);
+                if(view instanceof View root){
+                    View recycler=findRecycler(root);
+                    if(recycler!=null&&recycler.getParent() instanceof FrameLayout parent){
+                        FrameLayout overlay=new FrameLayout(host);
+                        overlay.setTag("watchlink_loading");
+                        LinearLayout box=new LinearLayout(host);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.setGravity(Gravity.CENTER_HORIZONTAL);
+                        float density=host.getResources().getDisplayMetrics().density;
+                        try{
+                            Class<?> lv=type("com.coui.appcompat.progressbar.COUILoadingView");
+                            View spinner=(View)lv.getConstructor(Context.class).newInstance(host);
+                            int size=(int)(24*density+0.5f);
+                            lv.getMethod("setWidth",int.class).invoke(spinner,size);
+                            lv.getMethod("setHeight",int.class).invoke(spinner,size);
+                            box.addView(spinner);
+                        }catch(Exception|LinkageError ignored){}
+                        TextView text=new TextView(host);
+                        text.setText("正在加载…");
+                        text.setTextSize(14);
+                        text.setTextColor(0x4D000000);
+                        box.addView(text);
+                        overlay.addView(box,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.CENTER));
+                        parent.addView(overlay,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT));
+                        handle.view=overlay;
+                        if(handle.hidden)parent.removeView(overlay);
+                        return;
+                    }
+                }
+            }catch(Exception ignored){}
+            if(++tries[0]<100)decor.postDelayed(attempt[0],30);
+        };
+        attempt[0].run();
+        return handle;
+    }
     void searchBar(String hint,Consumer<String> onChange){
         View decor=host.getWindow().getDecorView();
         int[] tries={0};
@@ -67,11 +123,10 @@ final class OHealthSettingsPage {
             bar.setTag("watchlink_search_bar");
             barType.getMethod("setSearchAnimateType",int.class).invoke(bar,1);
             barType.getMethod("setSearchBarContentDesc",String.class).invoke(bar,hint);
-            if(bar instanceof ViewGroup barGroup)for(int i=0;i<barGroup.getChildCount();i++){
-                View child=barGroup.getChildAt(i);
-                if(child.getClass().getName().equals("com.coui.appcompat.searchview.SearchBarBackgroundView")){
-                    try{child.getClass().getMethod("setBlurEffectEnable",boolean.class).invoke(child,false);}catch(Exception ignored){}
-                }
+            int displayId=0;
+            try{if(host.getDisplay()!=null)displayId=host.getDisplay().getDisplayId();}catch(Exception ignored){}
+            if(displayId!=0){
+                try{barType.getMethod("setIsDrawableMaterialEffect",boolean.class).invoke(bar,true);}catch(Exception ignored){}
             }
             EditText edit=(EditText)barType.getMethod("getSearchEditText").invoke(bar);
             edit.setHint(hint);
@@ -100,25 +155,18 @@ final class OHealthSettingsPage {
             int barHeight=(int)(50*density+0.5f);
             int barTopGap=(int)(8*density+0.5f);
             int barBottomGap=(int)(4*density+0.5f);
-            int barArea=barTopGap+barHeight+barBottomGap;
             int inset=recycler.getPaddingTop();
-            FrameLayout.LayoutParams rvLp=recycler.getLayoutParams() instanceof FrameLayout.LayoutParams
-                    ?(FrameLayout.LayoutParams)recycler.getLayoutParams()
-                    :new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT);
-            rvLp.width=ViewGroup.LayoutParams.MATCH_PARENT;
-            rvLp.height=ViewGroup.LayoutParams.MATCH_PARENT;
-            rvLp.topMargin=barArea;
-            rvLp.gravity=android.view.Gravity.TOP;
-            recycler.setLayoutParams(rvLp);
+            if(recycler instanceof ViewGroup rg)rg.setClipToPadding(false);
+            recycler.setPadding(recycler.getPaddingLeft(),barTopGap+barHeight+barBottomGap,
+                    recycler.getPaddingRight(),recycler.getPaddingBottom());
             FrameLayout.LayoutParams barLp=new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,barHeight);
             barLp.gravity=android.view.Gravity.TOP;
             barLp.topMargin=inset+barTopGap;
-            int clipTop=Math.max(0,inset+barTopGap+barHeight-barArea);
+            parent.addView(bar,barLp);
             Runnable applyClip=()->{
                 int height=recycler.getHeight();
-                if(height>0)recycler.setClipBounds(new android.graphics.Rect(0,clipTop,recycler.getWidth(),height));
+                if(height>0)recycler.setClipBounds(new android.graphics.Rect(0,Math.min(inset+barTopGap,height),recycler.getWidth(),height));
             };
-            parent.addView(bar,barLp);
             recycler.post(applyClip);
             recycler.addOnLayoutChangeListener((v,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->applyClip.run());
             return true;

@@ -15,12 +15,13 @@ final class NativeNotificationApps {
     }
     static void entry(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active,Runnable open){
         var row=page.action("应用通知管理","正在读取…",open);row.setEnabled(false);
-        load(host,page,worker,active,row,false);
+        load(host,page,worker,active,row,false,null);
     }
     static void render(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active){
-        load(host,page,worker,active,page.action("应用通知当前状态","正在读取…",null),true);
+        var loading=page.showLoading();
+        load(host,page,worker,active,null,true,loading);
     }
-    static void load(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active,OHealthSettingsPage.Row status,boolean details){
+    static void load(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active,OHealthSettingsPage.Row status,boolean details,OHealthSettingsPage.Loading loading){
         worker.execute(()->{
             List<Item> items=new ArrayList<>();int count=0;
             try{
@@ -33,11 +34,11 @@ final class NativeNotificationApps {
                     items.add(new Item(id,name,states[i]));if(states[i])count++;
                 }
                 items.sort(Comparator.comparing((Item item)->item.checked).reversed().thenComparing(item->item.name));
-            }catch(Exception | LinkageError e){host.runOnUiThread(()->{if(active.getAsBoolean()){status.setEnabled(true);status.setText("未获授权或暂无可读取的应用设置");}});return;}
+            }catch(Exception | LinkageError e){host.runOnUiThread(()->{if(active.getAsBoolean()){if(status!=null){status.setEnabled(true);status.setText("未获授权或暂无可读取的应用设置");}if(loading!=null)loading.hide();}});return;}
             String text=summary(items);
             host.runOnUiThread(()->{
                 if(!active.getAsBoolean())return;
-                status.setText(text);status.setEnabled(true);
+                if(status!=null){status.setText(text);status.setEnabled(true);}
                 if(!details)return;
                 for(Item item:items){
                     final boolean initial=item.checked;
@@ -56,7 +57,7 @@ final class NativeNotificationApps {
                                 boolean ok=result!=null&&result.getBoolean("ok")&&result.containsKey("enabled")&&result.getBoolean("enabled")==next;
                                 if(ok){
                                     item.checked=next;button.setChecked(next);button.setText(next?"已开启":"已关闭");
-                                    status.setText(summary(items));
+                                    if(status!=null)status.setText(summary(items));
                                 }else{
                                     button.setChecked(prior);button.setText(prior?"已开启":"已关闭");
                                     android.widget.Toast.makeText(host,NotificationPrefsWire.errorText(result),android.widget.Toast.LENGTH_SHORT).show();
@@ -78,6 +79,7 @@ final class NativeNotificationApps {
                         }catch(Exception ignored){}
                     }
                 });
+                if(loading!=null)loading.hide();
             });
         });
     }
