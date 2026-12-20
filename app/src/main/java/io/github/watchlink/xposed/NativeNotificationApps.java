@@ -18,7 +18,6 @@ final class NativeNotificationApps {
         load(host,page,worker,active,row,false);
     }
     static void render(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active){
-        page.section("应用通知管理");
         load(host,page,worker,active,page.action("应用通知当前状态","正在读取…",null),true);
     }
     static void load(Activity host,OHealthSettingsPage page,Executor worker,BooleanSupplier active,OHealthSettingsPage.Row status,boolean details){
@@ -40,28 +39,6 @@ final class NativeNotificationApps {
                 if(!active.getAsBoolean())return;
                 status.setText(text);status.setEnabled(true);
                 if(!details)return;
-                try{
-                    var rows=page.appRows;
-                    ClassLoader cl=host.getClassLoader();Class<?> edit=cl.loadClass("androidx.preference.EditTextPreference");
-                    Object search=edit.getConstructor(android.content.Context.class).newInstance(host);
-                    Class<?> listener=cl.loadClass("androidx.preference.Preference$OnPreferenceChangeListener");
-                    Object callback=java.lang.reflect.Proxy.newProxyInstance(cl,new Class[]{listener},(proxy,m,args)->{
-                        if(m.getName().equals("hashCode"))return System.identityHashCode(proxy);
-                        if(m.getName().equals("equals"))return proxy==args[0];
-                        if(!m.getName().equals("onPreferenceChange"))return "AppSearch";
-                        String q=String.valueOf(args[1]).trim().toLowerCase(Locale.ROOT);
-                        for(int i=0;i<rows.size();i++){
-                            Item item=items.get(i);Object pref=rows.get(i).pref;
-                            pref.getClass().getMethod("setVisible",boolean.class).invoke(pref,(item.name+" "+item.id).toLowerCase(Locale.ROOT).contains(q));
-                        }
-                        edit.getMethod("setSummary",CharSequence.class).invoke(search,q.isEmpty()?"按名称或包名搜索":q);return true;
-                    });
-                    edit.getMethod("setPersistent",boolean.class).invoke(search,false);
-                    edit.getMethod("setKey",String.class).invoke(search,"watchlink_search_apps");
-                    edit.getMethod("setTitle",CharSequence.class).invoke(search,"搜索应用");
-                    edit.getMethod("setOnPreferenceChangeListener",listener).invoke(search,callback);
-                    page.addSearch(search);
-                }catch(Exception ignored){}
                 for(Item item:items){
                     final boolean initial=item.checked;
                     var row=page.toggle(item.name,initial?"已开启":"已关闭",initial,(button,next)->{
@@ -90,6 +67,17 @@ final class NativeNotificationApps {
                     });
                     page.appRows.add(row);
                 }
+                var rows=page.appRows;
+                page.searchBar("搜索应用",query->{
+                    String q=query.trim().toLowerCase(Locale.ROOT);
+                    for(int i=0;i<rows.size();i++){
+                        Item item=items.get(i);Object pref=rows.get(i).pref;
+                        try{
+                            pref.getClass().getMethod("setVisible",boolean.class).invoke(pref,
+                                    (item.name+" "+item.id).toLowerCase(Locale.ROOT).contains(q));
+                        }catch(Exception ignored){}
+                    }
+                });
             });
         });
     }

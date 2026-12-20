@@ -2,8 +2,16 @@ package io.github.watchlink.xposed;
 
 import android.app.Activity;
 import android.content.Context;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import java.lang.reflect.*;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /** Bind to the host fragment's existing PreferenceScreen. No overlay or replacement toolbar. */
 final class OHealthSettingsPage {
@@ -35,7 +43,98 @@ final class OHealthSettingsPage {
         this.host=host;this.fragment=fragment;this.screen=screen;loader=host.getClassLoader();
     }
     final java.util.List<Row> appRows=new java.util.ArrayList<>();
-    void addSearch(Object search)throws Exception{invoke(group,"addPreference",type("androidx.preference.Preference"),search);}
+    void searchBar(String hint,Consumer<String> onChange){
+        View decor=host.getWindow().getDecorView();
+        int[] tries={0};
+        Runnable[] attempt=new Runnable[1];
+        attempt[0]=()->{
+            if(host.isDestroyed()||host.isFinishing())return;
+            try{
+                Object view=type("androidx.fragment.app.Fragment").getMethod("getView").invoke(fragment);
+                if(view instanceof View root&&root.isLaidOut()&&root.getWidth()>0&&attachSearch(root,hint,onChange))return;
+            }catch(Exception ignored){}
+            if(++tries[0]<80)decor.postDelayed(attempt[0],50);
+        };
+        attempt[0].run();
+    }
+    private boolean attachSearch(View root,String hint,Consumer<String> onChange){
+        try{
+            if(root.findViewWithTag("watchlink_search_bar")!=null)return true;
+            View recycler=findRecycler(root);
+            if(recycler==null||!(recycler.getParent() instanceof FrameLayout parent))return false;
+            Class<?> barType=type("com.coui.appcompat.searchview.COUISearchBar");
+            View bar=(View)barType.getConstructor(Context.class).newInstance(host);
+            bar.setTag("watchlink_search_bar");
+            barType.getMethod("setSearchAnimateType",int.class).invoke(bar,1);
+            barType.getMethod("setSearchBarContentDesc",String.class).invoke(bar,hint);
+            if(bar instanceof ViewGroup barGroup)for(int i=0;i<barGroup.getChildCount();i++){
+                View child=barGroup.getChildAt(i);
+                if(child.getClass().getName().equals("com.coui.appcompat.searchview.SearchBarBackgroundView")){
+                    try{child.getClass().getMethod("setBlurEffectEnable",boolean.class).invoke(child,false);}catch(Exception ignored){}
+                }
+            }
+            EditText edit=(EditText)barType.getMethod("getSearchEditText").invoke(bar);
+            edit.setHint(hint);
+            edit.addTextChangedListener(new TextWatcher(){
+                @Override public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                @Override public void onTextChanged(CharSequence s,int start,int before,int count){}
+                @Override public void afterTextChanged(Editable s){onChange.accept(s==null?"":s.toString());}
+            });
+            bar.setOnClickListener(v->{
+                try{
+                    barType.getMethod("changeStateImmediately",int.class).invoke(bar,1);
+                    barType.getMethod("openSoftInput",boolean.class).invoke(bar,true);
+                }catch(Exception ignored){}
+            });
+            Object button=barType.getMethod("getFunctionalButton").invoke(bar);
+            if(button instanceof TextView buttonView)buttonView.setOnClickListener(v->{
+                edit.setText("");
+                try{
+                    barType.getMethod("openSoftInput",boolean.class).invoke(bar,false);
+                    barType.getMethod("changeStateImmediately",int.class).invoke(bar,0);
+                }catch(Exception ignored){}
+            });
+            Object clear=barType.getMethod("getQuickDeleteButton").invoke(bar);
+            if(clear instanceof View clearView)clearView.setOnClickListener(v->edit.setText(""));
+            float density=host.getResources().getDisplayMetrics().density;
+            int barHeight=(int)(50*density+0.5f);
+            int barTopGap=(int)(8*density+0.5f);
+            int barBottomGap=(int)(4*density+0.5f);
+            int barArea=barTopGap+barHeight+barBottomGap;
+            int inset=recycler.getPaddingTop();
+            FrameLayout.LayoutParams rvLp=recycler.getLayoutParams() instanceof FrameLayout.LayoutParams
+                    ?(FrameLayout.LayoutParams)recycler.getLayoutParams()
+                    :new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT);
+            rvLp.width=ViewGroup.LayoutParams.MATCH_PARENT;
+            rvLp.height=ViewGroup.LayoutParams.MATCH_PARENT;
+            rvLp.topMargin=barArea;
+            rvLp.gravity=android.view.Gravity.TOP;
+            recycler.setLayoutParams(rvLp);
+            FrameLayout.LayoutParams barLp=new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,barHeight);
+            barLp.gravity=android.view.Gravity.TOP;
+            barLp.topMargin=inset+barTopGap;
+            int clipTop=Math.max(0,inset+barTopGap+barHeight-barArea);
+            Runnable applyClip=()->{
+                int height=recycler.getHeight();
+                if(height>0)recycler.setClipBounds(new android.graphics.Rect(0,clipTop,recycler.getWidth(),height));
+            };
+            parent.addView(bar,barLp);
+            recycler.post(applyClip);
+            recycler.addOnLayoutChangeListener((v,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->applyClip.run());
+            return true;
+        }catch(Exception|LinkageError ignored){return false;}
+    }
+    private View findRecycler(View root){
+        try{
+            Class<?> recycler=type("androidx.recyclerview.widget.RecyclerView");
+            if(recycler.isInstance(root))return root;
+            if(root instanceof ViewGroup group)for(int i=0;i<group.getChildCount();i++){
+                View found=findRecycler(group.getChildAt(i));
+                if(found!=null)return found;
+            }
+        }catch(Exception ignored){}
+        return null;
+    }
     void section(String title){
         try{
             fragment.getClass().getMethod("Q4",type("androidx.preference.PreferenceScreen"),boolean.class,type("kotlin.jvm.functions.Function1")).invoke(fragment,screen,true,block(g->{
