@@ -32,9 +32,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
     private static final String TAG = "io.github.watchlink.temperature.";
 
     private final Map<Activity, Boolean> nightAvailable = new WeakHashMap<>();
-    private final Map<Activity, View> selectors = new WeakHashMap<>();
-    private final Map<Activity, TemperatureModeTransition> transitions = new WeakHashMap<>();
-    private final Map<Activity, List<Integer>> selectorModes = new WeakHashMap<>();
     private final Map<View, CharSequence> titles = new WeakHashMap<>();
     private final XposedInterface module;
     private final ClassLoader loader;
@@ -385,7 +382,8 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
                             nightAvailable.put(a, night);
                             long skinTime = data.points().stream().mapToLong(OHealthUiBridge.WristPoint::time).max().orElse(-1);
                             long bodyTime = data.body().stream().mapToLong(OHealthUiBridge.WristPoint::time).max().orElse(-1);
-                            int preferred = night ? 0 : bodyTime > skinTime ? 2 : 1;
+                            // Show imported body temperature directly; no injected mode strip.
+                            int preferred = !data.body().isEmpty() ? 2 : night ? 0 : 1;
                             int mode = a.getIntent().getIntExtra(MODE_EXTRA, preferred);
                             if (mode == 0 && !night || mode == 1 && data.points().isEmpty() || mode == 2 && data.body().isEmpty()) {
                                 mode = preferred;
@@ -429,7 +427,7 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
             if (v != null) {
                 if (!titles.containsKey(v)) titles.put(v, (CharSequence) call(v, "getTitle"));
                 call(v, "setTitle", new Class<?>[]{CharSequence.class},
-                        mode == 0 ? titles.get(v) : mode == 1 ? "皮肤温度" : "体温");
+                        mode == 2 ? "体温" : titles.get(v));
             }
         }
         a.invalidateOptionsMenu();
@@ -439,84 +437,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
                 else queue(f);
             }
         }
-        installSelector(a);
-    }
-
-    private void selectMode(Activity a, int mode) {
-        int previous = a.getIntent().getIntExtra(MODE_EXTRA, 1);
-        if (!enabled() || previous == mode) return;
-        TemperatureModeTransition transition = transitions.computeIfAbsent(a, ignored -> new TemperatureModeTransition());
-        try {
-            long token = transition.capture(find(a, "vp_health_wrist_temperature_history"));
-            switchMode(a, mode);
-            // Rendering is queued first; the pager retains its native period and scroll state.
-            main.post(() -> { if (!closed) transition.play(token, mode > previous ? 1 : -1); else transition.close(); });
-        } catch (Exception e) { transition.close(); failure("MODE", e); }
-    }
-
-    private void installSelector(Activity a) throws Exception {
-        var data = available.get(a);
-        if (data == null) return;
-        List<Integer> modes = new ArrayList<>();
-        if (Boolean.TRUE.equals(nightAvailable.get(a))) modes.add(0);
-        if (!data.points().isEmpty()) modes.add(1);
-        if (!data.body().isEmpty()) modes.add(2);
-        View shell = selectors.get(a);
-        if (!modes.equals(selectorModes.get(a))) {
-            if (shell != null && shell.getParent() instanceof ViewGroup p) p.removeView(shell);
-            selectors.remove(a); selectorModes.remove(a); shell = null;
-        }
-        if (modes.size() < 2) return;
-        int position = modes.indexOf(a.getIntent().getIntExtra(MODE_EXTRA, 1));
-        if (shell != null) {
-            call(((ViewGroup) shell).getChildAt(0), "selectSegmentAt", new Class<?>[]{int.class}, Math.max(0, position));
-            return;
-        }
-        View tab = find(a, "segment_wrist_temperature_history");
-        if (tab == null || !(tab.getParent() instanceof ViewGroup parent)) return;
-        View duplicate = parent.findViewWithTag(TAG + "selector");
-        if (duplicate != null) parent.removeView(duplicate);
-        LinearLayout container = new LinearLayout(a);
-        container.setTag(TAG + "selector");
-        container.setPadding(dp(a, 16), dp(a, 4), dp(a, 16), dp(a, 8));
-        // Use exactly the host's period selector, including its moving pill and text animation.
-        View bar = (View) Class.forName("com.heytap.health.base.ui.widget.HealthSegmentButtonLayout", false, loader)
-                .getConstructor(Context.class).newInstance(a);
-        call(bar, "setSegmentButtons", new Class<?>[]{String[].class}, (Object) modes.stream()
-                .map(mode -> mode == 0 ? "夜间腕温" : mode == 1 ? "皮肤温度" : "体温").toArray(String[]::new));
-        call(bar, "setMaterialEffectEnabled", new Class<?>[]{boolean.class}, false);
-        call(bar, "setSegmentHeight", new Class<?>[]{float.class}, 36f);
-        call(bar, "selectSegmentAt", new Class<?>[]{int.class}, Math.max(0, position));
-        Class<?> listener = Class.forName("com.coui.appcompat.segmentbutton.COUISegmentButtonLayout$OnSegmentSelectedListener", false, loader);
-        Object callback = Proxy.newProxyInstance(loader, new Class<?>[]{listener}, (proxy, method, args) -> {
-            if (method.getDeclaringClass() == Object.class) return switch (method.getName()) {
-                case "hashCode" -> System.identityHashCode(proxy); case "equals" -> proxy == args[0]; default -> "WatchLinkTemperatureSelector";
-            };
-            if (args != null && args.length == 1 && args[0] instanceof Integer index && index >= 0 && index < modes.size()) selectMode(a, modes.get(index));
-            return null;
-        });
-        call(bar, "setOnSegmentSelectedListener", new Class<?>[]{listener}, callback);
-        // Horizontal gestures on the mode strip change mode; native chart/period gestures remain native.
-        for (int i = 0; i < modes.size(); i++) {
-            View segment = (View) call(bar, "getSegmentAt", new Class<?>[]{int.class}, i);
-            segment.setOnTouchListener(new View.OnTouchListener() {
-                float x, y; boolean swipe;
-                @Override public boolean onTouch(View v, MotionEvent event) {
-                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) { x=event.getX(); y=event.getY(); swipe=false; }
-                    float dx=event.getX()-x, dy=event.getY()-y;
-                    if (event.getActionMasked()==MotionEvent.ACTION_MOVE && Math.abs(dx)>dp(a,24) && Math.abs(dx)>Math.abs(dy)*1.5f) { swipe=true; v.getParent().requestDisallowInterceptTouchEvent(true); }
-                    if (event.getActionMasked()==MotionEvent.ACTION_UP && swipe) {
-                        int next=modes.indexOf(a.getIntent().getIntExtra(MODE_EXTRA,1))+(dx<0?1:-1);
-                        if(next>=0&&next<modes.size())selectMode(a,modes.get(next));
-                        v.setPressed(false); return true;
-                    }
-                    return swipe;
-                }
-            });
-        }
-        container.addView(bar, new LinearLayout.LayoutParams(-1, -2));
-        parent.addView(container, parent.indexOfChild(tab) + 1, new ViewGroup.LayoutParams(-1, -2));
-        selectors.put(a, container); selectorModes.put(a, List.copyOf(modes));
     }
 
     private View find(Activity a, String id) {
@@ -1361,7 +1281,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
     }
 
     private void revert(Activity a) {
-        TemperatureModeTransition transition = transitions.remove(a); if (transition != null) transition.close();
         pages.remove(a);
         for (Fragment f : fragments.values()) {
             if (f.activity == a) {
@@ -1413,8 +1332,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
         pages.remove(a);
         available.remove(a);
         nightAvailable.remove(a);
-        selectors.remove(a); selectorModes.remove(a);
-        TemperatureModeTransition transition = transitions.remove(a); if (transition != null) transition.close();
         titles.keySet().removeIf(v -> activity(v.getContext()) == a);
         fragments.values().removeIf(f -> f.activity == a);
         models.values().removeIf(f -> !fragments.containsKey(f));
@@ -1429,8 +1346,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
             var previous = available.get(a);
             if (!enabled() || previous != null && !Objects.equals(previous.account(), owner.account())) {
                 revert(a);
-                View selector = selectors.remove(a); selectorModes.remove(a);
-                if (selector != null && selector.getParent() instanceof ViewGroup parent) parent.removeView(selector);
                 available.remove(a);
                 nightAvailable.remove(a);
             }
@@ -1461,9 +1376,6 @@ final class OHealthWristPage implements AutoCloseable, Application.ActivityLifec
         Runnable teardown = () -> {
             try {
                 for (Fragment f : fragments.values()) restoreFragment(f);
-                for (View v : selectors.values()) if (v.getParent() instanceof ViewGroup p) p.removeView(v);
-                selectors.clear(); selectorModes.clear();
-                transitions.values().forEach(TemperatureModeTransition::close); transitions.clear();
                 for (var entry : titles.entrySet()) {
                     try { call(entry.getKey(), "setTitle", new Class<?>[]{CharSequence.class}, entry.getValue()); } catch (Exception e) { failure("TITLE_RESTORE", e); }
                 }
