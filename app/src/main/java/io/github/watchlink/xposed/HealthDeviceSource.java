@@ -15,6 +15,12 @@ final class HealthDeviceSource implements AutoCloseable {
     HealthDeviceSource(Context a,Executor e,HostSettings s,HealthWatchStatusCollector c,HealthWatchImageResolver i){app=a;worker=e;settings=s;collector=c;images=i;}
     private boolean allowed(){return settings!=null&&(settings.isHealthDeviceEnabled()||settings.isHealthNativePanelEnabled());}
     void install(){receiver=new BroadcastReceiver(){@Override public void onReceive(Context context,Intent intent){
+        if(intent==null)return;
+        if(NotificationPrefsWire.ACTION.equals(intent.getAction())){
+            NotificationPrefsWire.receive(app,intent,getSentFromPackage(),getSentFromUid(),worker,
+                    () -> !closed && settings!=null && settings.isHealthNativePanelEnabled());
+            return;
+        }
         if(closed||!allowed()||!HealthDeviceWire.ACTION.equals(intent.getAction())||!HealthSyncConfig.OHEALTH.equals(getSentFromPackage()))return;
         try{if(getSentFromUid()!=app.getPackageManager().getApplicationInfo(HealthSyncConfig.OHEALTH,0).uid)return;}catch(Exception unavailable){return;}
         Bundle extras=intent.getExtras();if(extras==null)return;IBinder reply=extras.getBinder("reply");String nonce=extras.getString("nonce");if(reply==null||nonce==null||nonce.length()!=36)return;
@@ -27,6 +33,8 @@ final class HealthDeviceSource implements AutoCloseable {
             value.putBoolean("imageResolved",true);
             if(!closed&&allowed())HealthDeviceWire.reply(reply,nonce,value);
         });}catch(java.util.concurrent.RejectedExecutionException ignored){}
-    }};app.registerReceiver(receiver,new IntentFilter(HealthDeviceWire.ACTION),Context.RECEIVER_EXPORTED);}
+    }};IntentFilter filter=new IntentFilter(HealthDeviceWire.ACTION);
+        filter.addAction(NotificationPrefsWire.ACTION);
+        app.registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED);}
     @Override public void close(){closed=true;if(receiver!=null)try{app.unregisterReceiver(receiver);}catch(RuntimeException ignored){}}
 }

@@ -41,6 +41,13 @@
             android:authorities="${applicationId}.XposedService"
             android:permission="${applicationId}.permission.CONTROL_RINGING" />
 
+        <!-- Only DeviceOptionsProvider.call accepts requests, after caller and scope checks. -->
+        <provider
+            android:name=".DeviceOptionsProvider"
+            android:authorities="${applicationId}.deviceoptions"
+            android:exported="true"
+            android:grantUriPermissions="false" />
+
         <provider
             android:name=".diagnostics.DiagnosticFileProvider"
             android:authorities="${applicationId}.diagnostics.files"
